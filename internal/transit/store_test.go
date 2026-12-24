@@ -339,6 +339,32 @@ func TestPruneOutlastsStatementTimeout(t *testing.T) {
 		t.Fatal("capture not pruned", n, e)
 	}
 }
+func TestMigrationWaitsWithoutBlockingReads(t *testing.T) {
+	s, _ := setup(t)
+	ctx := context.Background()
+	importing, e := s.DB.Begin(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer importing.Rollback(ctx)
+	if _, e = importing.Exec(ctx, "LOCK TABLE stop_times IN ROW EXCLUSIVE MODE"); e != nil {
+		t.Fatal(e)
+	}
+	migrated := make(chan error, 1)
+	go func() { migrated <- s.Migrate(ctx) }()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if e = s.DB.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation='stop_times'::regclass AND NOT granted)").Scan(&waiting); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if _, e = s.Status(ctx); e != nil {
+		t.Error("feed status blocked by a waiting migration:", e)
+	}
+	_ = importing.Rollback(ctx)
+	if e = <-migrated; e != nil {
+		t.Fatal(e)
+	}
+}
 func TestGenerationIDsSurviveRestore(t *testing.T) {
 	s, ns := setup(t)
 	ctx := context.Background()
