@@ -8,3 +8,4 @@ web/playwright-report/
 bench/raw/*/transit
 /backups/
 /.deploy/
+/status/

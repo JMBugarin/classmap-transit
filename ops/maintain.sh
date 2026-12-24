@@ -19,3 +19,8 @@ ops/backup.sh || ok=
 TAG=$tag dc run --rm --no-deps -e RETAIN="${RETAIN:-168h}" api prune || ok=
 ops/schedule.sh || echo "schedule refresh failed" >&2
 [ -n "$ok" ]
+ends=$(dc exec -T db psql -U postgres -d "${DB_NAME:-transit}" -At < ops/schedule-ends.sql)
+disk=$(df -Pk . | awk 'NR==2 {print $5+0}')
+mkdir -p status
+printf '{"finished_at":%s,"disk_used_percent":%s,"schedule_ends":"%s"}\n' "$(date +%s)" "$disk" "$ends" > status/new
+mv status/new status/maintenance.json
