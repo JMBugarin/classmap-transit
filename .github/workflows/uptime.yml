@@ -1,0 +1,20 @@
+name: uptime
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: uptime
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      # One issue per outage: opening it emails the owner, and its open and close times are the record.
+      - run: ops/report.sh https://32-188-109-110.sslip.io
