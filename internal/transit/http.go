@@ -296,7 +296,7 @@ func (s *Store) Scheduled(ctx context.Context, stop string, limit int, now time.
 		date := local.AddDate(0, 0, -back)
 		day := date.Format("2006-01-02")
 		// METRO publishes a schedule before it takes effect, so each service date uses the newest import that covers it.
-		rows, e := s.DB.Query(ctx, `SELECT t.id,st.departure FROM stop_times st JOIN trips t ON (t.version,t.id)=(st.version,st.trip) JOIN calendars c ON (c.version,c.id)=(t.version,t.service) LEFT JOIN calendar_dates cd ON (cd.version,cd.service,cd.date)=(c.version,c.id,$2::date) WHERE st.version=(SELECT s.id FROM schedules s WHERE EXISTS (SELECT 1 FROM calendars v WHERE v.version=s.id AND $2::date BETWEEN v.start_date AND v.end_date) ORDER BY s.imported_at DESC,s.id LIMIT 1) AND st.stop=$1 AND COALESCE(cd.added,($2::date BETWEEN c.start_date AND c.end_date AND c.weekdays[$3])) ORDER BY st.departure,t.id LIMIT 1000`, stop, day, int(date.Weekday())+1)
+		rows, e := s.DB.Query(ctx, `SELECT t.id,st.departure FROM stop_times st JOIN trips t ON (t.version,t.id)=(st.version,st.trip) JOIN calendars c ON (c.version,c.id)=(t.version,t.service) LEFT JOIN calendar_dates cd ON (cd.version,cd.service,cd.date)=(c.version,c.id,$2::date) WHERE st.version=(SELECT s.id FROM schedules s WHERE EXISTS (SELECT 1 FROM calendars v WHERE v.version=s.id AND $2::date BETWEEN v.start_date AND v.end_date) OR EXISTS (SELECT 1 FROM calendar_dates a WHERE a.version=s.id AND a.date=$2::date AND a.added) ORDER BY s.imported_at DESC,s.id LIMIT 1) AND st.stop=$1 AND COALESCE(cd.added,($2::date BETWEEN c.start_date AND c.end_date AND c.weekdays[$3])) ORDER BY st.departure,t.id LIMIT 1000`, stop, day, int(date.Weekday())+1)
 		if e != nil {
 			return nil, e
 		}

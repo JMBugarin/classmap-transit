@@ -180,17 +180,22 @@ func TestImportRealMetroSchedule(t *testing.T) {
 	}
 }
 
-func gtfsZip(t *testing.T, from, to, departure string) []byte {
+func gtfsZip(t *testing.T, from, to, departure string, added ...string) []byte {
 	t.Helper()
+	exceptions := "service_id,date,exception_type\n"
+	for _, d := range added {
+		exceptions += "d," + d + ",1\n"
+	}
 	var b bytes.Buffer
 	z := zip.NewWriter(&b)
 	for name, body := range map[string]string{
-		"agency.txt":     "agency_id,agency_timezone\n1,America/Los_Angeles\n",
-		"routes.txt":     "route_id,route_short_name,route_long_name\nr,1,One\n",
-		"stops.txt":      "stop_id,stop_name\nchangeover,Changeover\n",
-		"calendar.txt":   "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nd,1,1,1,1,1,1,1," + from + "," + to + "\n",
-		"trips.txt":      "route_id,service_id,trip_id\nr,d,day-" + from + "\nr,d,late-" + from + "\n",
-		"stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nday-" + from + "," + departure + "," + departure + ",changeover,1\nlate-" + from + ",25:30:00,25:30:00,changeover,1\n",
+		"agency.txt":         "agency_id,agency_timezone\n1,America/Los_Angeles\n",
+		"calendar_dates.txt": exceptions,
+		"routes.txt":         "route_id,route_short_name,route_long_name\nr,1,One\n",
+		"stops.txt":          "stop_id,stop_name\nchangeover,Changeover\n",
+		"calendar.txt":       "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nd,1,1,1,1,1,1,1," + from + "," + to + "\n",
+		"trips.txt":          "route_id,service_id,trip_id\nr,d,day-" + from + "\nr,d,late-" + from + "\n",
+		"stop_times.txt":     "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nday-" + from + "," + departure + "," + departure + ",changeover,1\nlate-" + from + ",25:30:00,25:30:00,changeover,1\n",
 	} {
 		w, e := z.Create(name)
 		if e == nil {
@@ -209,7 +214,7 @@ func gtfsZip(t *testing.T, from, to, departure string) []byte {
 func TestScheduledUsesScheduleInEffect(t *testing.T) {
 	s, _ := setup(t)
 	ctx := context.Background()
-	for _, raw := range [][]byte{gtfsZip(t, "20310910", "20311216", "08:00:00"), gtfsZip(t, "20311217", "20320224", "09:00:00")} {
+	for _, raw := range [][]byte{gtfsZip(t, "20310910", "20311216", "08:00:00"), gtfsZip(t, "20311217", "20320224", "09:00:00", "20320301")} {
 		if _, e := s.ImportSchedule(ctx, raw); e != nil {
 			t.Fatal(e)
 		}
@@ -222,6 +227,7 @@ func TestScheduledUsesScheduleInEffect(t *testing.T) {
 		"next schedule imported early": {time.Date(2031, 12, 10, 7, 0, 0, 0, loc), []string{"day-20310910", "late-20310910"}},
 		"changeover night":             {time.Date(2031, 12, 17, 0, 30, 0, 0, loc), []string{"late-20310910", "day-20311217", "late-20311217"}},
 		"next schedule in effect":      {time.Date(2031, 12, 18, 7, 0, 0, 0, loc), []string{"day-20311217", "late-20311217"}},
+		"added date after the end":     {time.Date(2032, 3, 1, 7, 0, 0, 0, loc), []string{"day-20311217", "late-20311217"}},
 		"nothing in effect":            {time.Date(2032, 3, 10, 7, 0, 0, 0, loc), nil},
 	} {
 		got, e := s.Scheduled(ctx, "changeover", 10, c.at)
