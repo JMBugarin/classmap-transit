@@ -1,9 +1,12 @@
 package transit
 
 import (
+	"archive/zip"
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -173,6 +176,64 @@ func TestImportRealMetroSchedule(t *testing.T) {
 	for i, d := range got {
 		if d.Kind != "scheduled" || d.Time < at.Unix() || (i > 0 && d.Time < got[i-1].Time) {
 			t.Fatal(got)
+		}
+	}
+}
+
+func gtfsZip(t *testing.T, from, to, departure string) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	z := zip.NewWriter(&b)
+	for name, body := range map[string]string{
+		"agency.txt":     "agency_id,agency_timezone\n1,America/Los_Angeles\n",
+		"routes.txt":     "route_id,route_short_name,route_long_name\nr,1,One\n",
+		"stops.txt":      "stop_id,stop_name\nchangeover,Changeover\n",
+		"calendar.txt":   "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nd,1,1,1,1,1,1,1," + from + "," + to + "\n",
+		"trips.txt":      "route_id,service_id,trip_id\nr,d,day-" + from + "\nr,d,late-" + from + "\n",
+		"stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nday-" + from + "," + departure + "," + departure + ",changeover,1\nlate-" + from + ",25:30:00,25:30:00,changeover,1\n",
+	} {
+		w, e := z.Create(name)
+		if e == nil {
+			_, e = io.WriteString(w, body)
+		}
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e := z.Close(); e != nil {
+		t.Fatal(e)
+	}
+	return b.Bytes()
+}
+
+func TestScheduledUsesScheduleInEffect(t *testing.T) {
+	s, _ := setup(t)
+	ctx := context.Background()
+	for _, raw := range [][]byte{gtfsZip(t, "20310910", "20311216", "08:00:00"), gtfsZip(t, "20311217", "20320224", "09:00:00")} {
+		if _, e := s.ImportSchedule(ctx, raw); e != nil {
+			t.Fatal(e)
+		}
+	}
+	loc, _ := time.LoadLocation("America/Los_Angeles")
+	for name, c := range map[string]struct {
+		at   time.Time
+		want []string
+	}{
+		"next schedule imported early": {time.Date(2031, 12, 10, 7, 0, 0, 0, loc), []string{"day-20310910", "late-20310910"}},
+		"changeover night":             {time.Date(2031, 12, 17, 0, 30, 0, 0, loc), []string{"late-20310910", "day-20311217", "late-20311217"}},
+		"next schedule in effect":      {time.Date(2031, 12, 18, 7, 0, 0, 0, loc), []string{"day-20311217", "late-20311217"}},
+		"nothing in effect":            {time.Date(2032, 3, 10, 7, 0, 0, 0, loc), nil},
+	} {
+		got, e := s.Scheduled(ctx, "changeover", 10, c.at)
+		if e != nil {
+			t.Fatal(name, e)
+		}
+		var trips []string
+		for _, d := range got {
+			trips = append(trips, d.Trip)
+		}
+		if !slices.Equal(trips, c.want) {
+			t.Errorf("%s: got %v want %v", name, trips, c.want)
 		}
 	}
 }
