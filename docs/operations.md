@@ -31,7 +31,7 @@ Set these in a `.env` next to `compose.yaml` (gitignored): `POSTGRES_PASSWORD`, 
 docker compose run --rm -e RETAIN=168h api prune
 ```
 
-This deletes captures, plus their fetches, jobs, outcomes and observations, when nothing has fetched them within `RETAIN` (default 7 days, minimum 1 h). It keeps every published generation (`feed_state`) and every capture whose job is pending or running. It works in batches of 1,000 rows per transaction, so it doesn't hold long locks. On the host, `ops/maintain.sh` runs daily from `ops/systemd/transit-maintain.timer` (11:00 UTC): backup, prune with `RETAIN=168h`, and delete dumps older than 7 days.
+This deletes captures, plus their fetches, jobs, outcomes and observations, when nothing has fetched them within `RETAIN` (default 7 days, minimum 1 h). It keeps every published generation (`feed_state`) and every capture whose job is pending or running. It works in batches of 1,000 rows per transaction, so it doesn't hold long locks. On the host, `ops/maintain.sh` runs daily from `ops/systemd/transit-maintain.timer` (11:00 UTC): backup, delete dumps older than 7 days, and prune with `RETAIN=168h`.
 
 Sizing: one METRO TripUpdates snapshot was 61 KB (`fixtures/metro-trips.pb`). At one poll per 30 s that is at most 2,880 captures and about 176 MB of raw protobuf per day, before deduplication by hash. Seven days of retention is about 1.2 GB of raw captures plus observations, which fits comfortably on a 20 GB volume.
 
@@ -125,6 +125,26 @@ Generation ids are capture ids. After the restore the sequence continued from th
 Fixed in schema version 2. New capture ids come from `next_capture_id()`, which takes the larger of the next sequence value and the database clock in microseconds since the Unix epoch, then moves the sequence to it. A restore can rewind the sequence but not the clock, so every id issued after a restore is larger than any id issued before the failure. This holds as long as the database host's clock doesn't step back past the time of the lost captures. Ids are about 1.8 × 10¹⁵, inside the 2⁵³ range that JSON clients read exactly. Existing ids keep their values, and the first new id after the upgrade jumps to the clock value. `TestGenerationIDsSurviveRestore` rewinds the sequence and deletes a published capture, the way restoring an older dump does, and checks that the next generation is larger than the lost one.
 
 An EBS snapshot of the root volume (`snap-0276bf58ff4ba696c`, 3.43 GB) took 3 min 24 s. It is crash-consistent, not a database backup, and the dumps stay the primary restore path.
+
+### Incident: disk full, 2026-12-07 to 2026-12-24
+
+PostgreSQL was down for 17 days and 12 hours. Departures, feed status, activity counting and room feedback answered 503. Vehicles and alerts kept working because the API holds them in memory.
+
+| Time (UTC) | Event |
+|---|---|
+| 11-27 11:01 | `transit prune` fails. One batch of deletes takes longer than the 5 s `statement_timeout` meant for API queries. It fails every day from here on. |
+| 11-27 to 12-06 | `maintain.sh` stops at that failure and never reaches the step that deletes old dumps. The database and the dumps both grow. |
+| 12-07 11:03 | The daily dump fills the 20 GB volume. The job stops and leaves the partial 856 MB file. |
+| 12-07 11:07 | PostgreSQL cannot write a checkpoint, panics and restarts in a loop. The loop uses up the CPU credits by 12-08. |
+| 12-24 23:34 | Two dumps, already copied off the host, are removed. That frees 184 MB, and PostgreSQL recovers by itself within 10 s. |
+
+Fixes:
+
+- Prune and migrations set `statement_timeout = 0` for their own transaction, as the schedule import already did. `TestPruneOutlastsStatementTimeout` reproduces the failure.
+- `maintain.sh` deletes old dumps straight after a good backup, before anything else can fail.
+- `backup.sh` removes its file when `pg_dump` fails.
+
+No stored data was lost. Polls during the outage were, except for 130 captures written while PostgreSQL was briefly up between crashes.
 
 ### Cost and budget
 
