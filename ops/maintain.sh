@@ -17,4 +17,5 @@ fi
 ok=1
 ops/backup.sh || ok=
 TAG=$tag dc run --rm --no-deps -e RETAIN="${RETAIN:-168h}" api prune || ok=
+ops/schedule.sh || echo "schedule refresh failed" >&2
 [ -n "$ok" ]
