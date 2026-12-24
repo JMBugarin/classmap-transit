@@ -95,6 +95,10 @@ func (s *Store) ImportSchedule(ctx context.Context, raw []byte) (string, error) 
 		return "", e
 	}
 	if tag.RowsAffected() == 0 {
+		// METRO went back to an earlier file, so it is the newest import again.
+		if _, e = tx.Exec(ctx, "UPDATE schedules SET imported_at=now() WHERE id=$1", id); e != nil {
+			return "", e
+		}
 		return id, tx.Commit(ctx)
 	}
 	copyRows := func(table string, cols []string, rows [][]any) error {

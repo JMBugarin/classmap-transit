@@ -244,6 +244,25 @@ func TestScheduledUsesScheduleInEffect(t *testing.T) {
 	}
 }
 
+func TestReimportedScheduleIsNewestAgain(t *testing.T) {
+	s, _ := setup(t)
+	ctx := context.Background()
+	loc, _ := time.LoadLocation("America/Los_Angeles")
+	first, second := gtfsZip(t, "20330101", "20330301", "08:00:00"), gtfsZip(t, "20330102", "20330301", "08:00:00")
+	for _, c := range []struct {
+		raw  []byte
+		want string
+	}{{first, "day-20330101"}, {second, "day-20330102"}, {first, "day-20330101"}} {
+		if _, e := s.ImportSchedule(ctx, c.raw); e != nil {
+			t.Fatal(e)
+		}
+		got, e := s.Scheduled(ctx, "changeover", 1, time.Date(2033, 1, 10, 7, 0, 0, 0, loc))
+		if e != nil || len(got) != 1 || got[0].Trip != c.want {
+			t.Fatalf("got %v (%v), want %s", got, e, c.want)
+		}
+	}
+}
+
 func FuzzParseTime(f *testing.F) {
 	for _, s := range []string{"00:00:00", "24:05:00", "167:59:59", "1:2", "a:b:c"} {
 		f.Add(s)

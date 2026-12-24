@@ -21,7 +21,7 @@ HTTP API ──> feed_state(live) ─> observations | scheduled fallback (GTFS s
 - **Publication policy.** Only GTFS-rt 2.0 `FULL_DATASET` snapshots with a header timestamp and unique, non-deleted entity ids are published. Older source times are recorded as `late`. Equal source time with the same hash is `duplicate`, with a different hash it's `conflict`, and future-dated or undecodable captures are `quarantined`. The live pointer never moves backwards.
 - **Freshness.** Each response computes `fresh` (≤90 s), `stale`, or `unavailable` from source time, including on warm cache hits. When predictions are missing or not fresh, the API returns scheduled departures from the newest imported GTFS static version that covers each service date, using the GTFS noon-minus-12h service-day rule (DST-safe, times past 24:00 supported).
 - **Replay.** `transit replay <name> <captures...>` reprocesses captures into the namespace `replay-<name>` with a pinned clock and prints a fingerprint of the published observations. The same inputs give the same fingerprint, and replay refuses the `live` namespace.
-- **Schedule import.** Bulk `COPY` inside one transaction, keyed by the zip's SHA-256, so re-imports are no-ops. `ops/schedule.sh` checks METRO's published zip once a day. The real METRO feed (235,038 stop times) imports in about 2.5 s locally.
+- **Schedule import.** Bulk `COPY` inside one transaction, keyed by the zip's SHA-256, so importing the same file again only marks it as the newest. `ops/schedule.sh` checks METRO's published zip once a day. The real METRO feed (235,038 stop times) imports in about 2.5 s locally.
 
 API contract: `api/openapi.yaml`. A test checks that the served routes match the spec.
 
