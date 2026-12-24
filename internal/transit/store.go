@@ -39,6 +39,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return e
 	}
 	defer tx.Rollback(ctx)
+	if _, e = tx.Exec(ctx, "SET LOCAL statement_timeout = 0"); e != nil {
+		return e
+	}
 	if _, e = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(570127)"); e != nil {
 		return e
 	}

@@ -27,6 +27,9 @@ func (s *Store) pruneBatch(ctx context.Context, before time.Time, batch int) (in
 		return 0, e
 	}
 	defer tx.Rollback(ctx)
+	if _, e = tx.Exec(ctx, "SET LOCAL statement_timeout = 0"); e != nil {
+		return 0, e
+	}
 	var ids []int64
 	e = tx.QueryRow(ctx, `SELECT coalesce(array_agg(id),'{}') FROM (SELECT c.id FROM captures c
 		WHERE c.fetched_at<$1
