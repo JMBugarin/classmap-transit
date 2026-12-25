@@ -339,6 +339,59 @@ func TestPruneOutlastsStatementTimeout(t *testing.T) {
 		t.Fatal("capture not pruned", n, e)
 	}
 }
+func TestVanishedClientIsDroppedWithinAMinute(t *testing.T) {
+	s, _ := setup(t)
+	var seconds int
+	if e := s.DB.QueryRow(context.Background(), "SELECT current_setting('tcp_keepalives_idle')::int+current_setting('tcp_keepalives_interval')::int*current_setting('tcp_keepalives_count')::int").Scan(&seconds); e != nil || seconds > 60 {
+		t.Fatalf("a vanished client keeps its locks for %d s (%v)", seconds, e)
+	}
+}
+
+func TestMigrationWaitsWithoutBlockingReads(t *testing.T) {
+	s, _ := setup(t)
+	ctx := context.Background()
+	importing, e := s.DB.Begin(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer importing.Rollback(ctx)
+	if _, e = importing.Exec(ctx, "LOCK TABLE stop_times IN ROW EXCLUSIVE MODE"); e != nil {
+		t.Fatal(e)
+	}
+	migrated := make(chan error, 1)
+	go func() { migrated <- s.Migrate(ctx) }()
+	for waiting := false; !waiting; time.Sleep(10 * time.Millisecond) {
+		if e = s.DB.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation='stop_times'::regclass AND NOT granted)").Scan(&waiting); e != nil {
+			t.Fatal(e)
+		}
+	}
+	quick, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, e = s.Status(quick); e != nil {
+		t.Error("feed status blocked by a waiting migration:", e)
+	}
+	_ = importing.Rollback(ctx)
+	if e = <-migrated; e != nil {
+		t.Fatal(e)
+	}
+}
+func TestMigrationGivesUpBehindALongPrune(t *testing.T) {
+	s, _ := setup(t)
+	ctx := context.Background()
+	pruning, e := s.DB.Begin(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer pruning.Rollback(ctx)
+	if _, e = pruning.Exec(ctx, "LOCK TABLE observations IN ROW EXCLUSIVE MODE"); e != nil {
+		t.Fatal(e)
+	}
+	limited, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if e = s.Migrate(limited); e == nil || !strings.Contains(e.Error(), "lock timeout") {
+		t.Fatalf("got %v, want a lock timeout", e)
+	}
+}
 func TestGenerationIDsSurviveRestore(t *testing.T) {
 	s, ns := setup(t)
 	ctx := context.Background()

@@ -30,6 +30,10 @@ func Open(ctx context.Context, url string) (*Store, error) {
 	}
 	c.MaxConns = 8
 	c.ConnConfig.RuntimeParams["statement_timeout"] = "5000"
+	// A client that vanishes loses its session, and its locks, within 25 s. The default is two hours.
+	c.ConnConfig.RuntimeParams["tcp_keepalives_idle"] = "10"
+	c.ConnConfig.RuntimeParams["tcp_keepalives_interval"] = "5"
+	c.ConnConfig.RuntimeParams["tcp_keepalives_count"] = "3"
 	db, e := pgxpool.NewWithConfig(ctx, c)
 	return &Store{DB: db, Now: time.Now}, e
 }

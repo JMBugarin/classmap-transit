@@ -103,3 +103,56 @@ esac
 		})
 	}
 }
+
+func TestScheduleRefreshUsesLatestImport(t *testing.T) {
+	const docker = `#!/bin/sh
+case "$*" in
+"compose version") ;;
+*"psql "*"SELECT id FROM schedules ORDER BY imported_at DESC,id LIMIT 1") echo "$LATEST" ;;
+*"api schedule /gtfs.zip") echo imported ;;
+*) exit 1 ;;
+esac
+`
+	dir := t.TempDir()
+	for _, sub := range []string{"ops", ".deploy"} {
+		if e := os.Mkdir(dir+"/"+sub, 0o755); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, name := range []string{"lib.sh", "schedule.sh"} {
+		src, e := filepath.Abs("../../ops/" + name)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = os.Symlink(src, dir+"/ops/"+name); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for path, body := range map[string]string{"docker": docker, ".deploy/current": "tag", "download": "published", ".deploy/gtfs.zip": "published"} {
+		if e := os.WriteFile(dir+"/"+path, []byte(body), 0o755); e != nil {
+			t.Fatal(e)
+		}
+	}
+	refresh := func(latest string) (string, error) {
+		cmd := exec.Command(dir + "/ops/schedule.sh")
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "SCHEDULE_URL=file://"+dir+"/download", "LATEST="+latest)
+		out, e := cmd.CombinedOutput()
+		return string(out), e
+	}
+	for _, c := range []struct{ latest, want string }{
+		{Hash([]byte("restored")), "imported\n"},
+		{Hash([]byte("published")), ""},
+		{"", "imported\n"},
+	} {
+		if out, e := refresh(c.latest); e != nil || out != c.want {
+			t.Errorf("latest %q: got %q (%v), want %q", c.latest, out, e, c.want)
+		}
+	}
+	if e := os.Mkdir(dir+"/.deploy/gtfs.new", 0o755); e != nil {
+		t.Fatal(e)
+	}
+	_, _ = refresh("")
+	if out, e := refresh(""); e != nil || out != "imported\n" {
+		t.Errorf("second run after a leftover directory: got %q (%v)", out, e)
+	}
+}

@@ -6,6 +6,10 @@ CREATE TABLE IF NOT EXISTS calendars(version text REFERENCES schedules(id), id t
 CREATE TABLE IF NOT EXISTS calendar_dates(version text, service text, date date, added boolean NOT NULL, PRIMARY KEY(version,service,date), FOREIGN KEY(version,service) REFERENCES calendars(version,id));
 CREATE TABLE IF NOT EXISTS trips(version text, id text, route text NOT NULL, service text NOT NULL, PRIMARY KEY(version,id), FOREIGN KEY(version,route) REFERENCES routes(version,id), FOREIGN KEY(version,service) REFERENCES calendars(version,id));
 CREATE TABLE IF NOT EXISTS stop_times(version text, trip text, stop text NOT NULL, sequence integer CHECK(sequence>=0), departure integer NOT NULL CHECK(departure>=0 AND departure<604800), PRIMARY KEY(version,trip,sequence), FOREIGN KEY(version,trip) REFERENCES trips(version,id), FOREIGN KEY(version,stop) REFERENCES stops(version,id));
+-- Built while nothing the API reads or writes is locked.
+CREATE INDEX IF NOT EXISTS stop_times_stop ON stop_times(version,stop);
+-- Behind a long prune, give up instead of making the API queue behind this migration.
+SET LOCAL lock_timeout = '5s';
 CREATE TABLE IF NOT EXISTS captures(id bigserial PRIMARY KEY, ns text NOT NULL, feed text NOT NULL, hash text NOT NULL, raw bytea NOT NULL, source_time bigint, fetched_at timestamptz NOT NULL, schedule text REFERENCES schedules(id), decoder text NOT NULL DEFAULT 'gtfs-bindings-v1.0.0', UNIQUE(ns,feed,hash));
 CREATE TABLE IF NOT EXISTS fetches(id bigserial PRIMARY KEY,capture bigint NOT NULL REFERENCES captures(id), fetched_at timestamptz NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(id bigserial PRIMARY KEY,capture bigint NOT NULL UNIQUE REFERENCES captures(id),state text NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','running','done','failed','quarantined')), token bigint NOT NULL DEFAULT 0, attempts integer NOT NULL DEFAULT 0, lease_until timestamptz, available_at timestamptz NOT NULL DEFAULT now(), error text);
@@ -28,3 +32,4 @@ INSERT INTO schema_versions VALUES(4) ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS room_feedback(id bigserial PRIMARY KEY, received_at timestamptz NOT NULL, place text NOT NULL CHECK(place ~ '^[a-z0-9-]{1,80}$'), kind text NOT NULL CHECK(kind IN ('easy','unclear','tip','missing')), message text CHECK(message IS NULL OR char_length(message) BETWEEN 1 AND 280), reviewed_at timestamptz);
 CREATE INDEX IF NOT EXISTS room_feedback_received ON room_feedback(received_at);
 INSERT INTO schema_versions VALUES(5) ON CONFLICT DO NOTHING;
+INSERT INTO schema_versions VALUES(6) ON CONFLICT DO NOTHING;
