@@ -260,13 +260,15 @@ func TestDeparturesNameTheRouteAndSign(t *testing.T) {
 		raw := zipOf(t, map[string]string{
 			"agency.txt":   "agency_id,agency_timezone\n1,America/Los_Angeles\n",
 			"routes.txt":   "route_id,route_short_name,route_long_name\n" + c[0] + "," + c[0] + ",Loop\n",
-			"stops.txt":    "stop_id,stop_name\nsigns,Signs\n",
+			"stops.txt":    "stop_id,stop_name\nsigns,Signs\nother,Other\n",
 			"calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nd,1,1,1,1,1,1,1," + c[1] + "," + c[2] + "\n",
-			"trips.txt":    "route_id,service_id,trip_id,trip_headsign\n" + c[0] + ",d,loop,Campus\n" + c[0] + ",d,late,Campus\n",
+			"trips.txt":    "route_id,service_id,trip_id,trip_headsign\n" + c[0] + ",d,loop,Campus\n" + c[0] + ",d,late,Campus\n" + c[0] + ",d,bare,\n" + c[0] + ",d,elsewhere,Campus\n",
 			"stop_times.txt": "trip_id,departure_time,stop_id,stop_sequence,stop_headsign\n" +
 				"loop,10:00:00,signs,1,\n" +
 				"loop,10:40:00,signs,9," + c[0] + " - Downtown\n" +
-				"late,24:30:00,signs,1," + c[0] + " - Last bus\n",
+				"late,24:30:00,signs,1," + c[0] + " - Last bus\n" +
+				"bare,11:00:00,signs,1,\n" +
+				"elsewhere,10:00:00,other,1,\n",
 		})
 		id, e := s.ImportSchedule(ctx, raw)
 		if e != nil {
@@ -279,23 +281,32 @@ func TestDeparturesNameTheRouteAndSign(t *testing.T) {
 			t.Fatal("signs not added to an earlier import", e)
 		}
 	}
+	type visit struct{ minutes, sequence int }
+	morning := time.Date(2035, 12, 16, 9, 50, 0, 0, loc)
 	for name, c := range map[string]struct {
 		now       time.Time
-		predicted map[string][]int
+		predicted map[string][]visit
 		want      []string
 	}{
-		"twice at one stop":    {time.Date(2035, 12, 16, 9, 50, 0, 0, loc), map[string][]int{"loop": {12, 53}, "extra": {60}}, []string{"loop 18 Campus fresh", "loop 18 Downtown fresh", "extra ? ? fresh"}},
-		"after midnight":       {time.Date(2035, 12, 17, 0, 20, 0, 0, loc), map[string][]int{"late": {15}}, []string{"late 18 Last bus fresh"}},
-		"next season":          {time.Date(2035, 12, 17, 9, 50, 0, 0, loc), map[string][]int{"loop": {12}}, []string{"loop 19 Campus fresh"}},
-		"without predictions":  {time.Date(2035, 12, 17, 9, 50, 0, 0, loc), nil, []string{"loop 19 Campus scheduled", "loop 19 Downtown scheduled", "late 19 Last bus scheduled"}},
-		"no schedule for date": {time.Date(2036, 3, 1, 9, 50, 0, 0, loc), map[string][]int{"loop": {12}}, []string{"loop ? ? fresh"}},
+		"25 minutes late":      {morning, map[string][]visit{"loop": {{35, 1}, {75, 9}}}, []string{"loop 18 Campus fresh", "loop 18 Downtown fresh"}},
+		"no stop sequence":     {morning, map[string][]visit{"loop": {{12, 0}, {53, 0}}}, []string{"loop 18 Campus fresh", "loop 18 Downtown fresh"}},
+		"repeated sequence":    {morning, map[string][]visit{"loop": {{12, 9}, {53, 9}}}, []string{"loop 18 Downtown fresh", "loop 18 Downtown fresh"}},
+		"not in the schedule":  {morning, map[string][]visit{"extra": {{60, 1}}, "elsewhere": {{61, 1}}, "bare": {{70, 1}}}, []string{"extra ? ? fresh", "elsewhere ? ? fresh", "bare 18 ? fresh"}},
+		"after midnight":       {time.Date(2035, 12, 17, 0, 20, 0, 0, loc), map[string][]visit{"late": {{15, 1}}}, []string{"late 18 Last bus fresh"}},
+		"next season":          {morning.AddDate(0, 0, 1), map[string][]visit{"loop": {{12, 1}}}, []string{"loop 19 Campus fresh"}},
+		"without predictions":  {morning.AddDate(0, 0, 1), nil, []string{"loop 19 Campus scheduled", "loop 19 Downtown scheduled", "bare 19 ? scheduled", "late 19 Last bus scheduled"}},
+		"no schedule for date": {time.Date(2036, 3, 1, 9, 50, 0, 0, loc), map[string][]visit{"loop": {{12, 1}}}, []string{"loop ? ? fresh"}},
 	} {
 		s.Now = func() time.Time { return c.now }
 		var entities []*gtfs.FeedEntity
-		for trip, minutes := range c.predicted {
+		for trip, visits := range c.predicted {
 			u := &gtfs.TripUpdate{Trip: &gtfs.TripDescriptor{TripId: proto.String(trip)}}
-			for _, m := range minutes {
-				u.StopTimeUpdate = append(u.StopTimeUpdate, &gtfs.TripUpdate_StopTimeUpdate{StopId: proto.String("signs"), Arrival: &gtfs.TripUpdate_StopTimeEvent{Time: proto.Int64(c.now.Unix() + int64(m)*60)}})
+			for _, v := range visits {
+				st := &gtfs.TripUpdate_StopTimeUpdate{StopId: proto.String("signs"), Arrival: &gtfs.TripUpdate_StopTimeEvent{Time: proto.Int64(c.now.Unix() + int64(v.minutes)*60)}}
+				if v.sequence > 0 {
+					st.StopSequence = proto.Uint32(uint32(v.sequence))
+				}
+				u.StopTimeUpdate = append(u.StopTimeUpdate, st)
 			}
 			entities = append(entities, &gtfs.FeedEntity{Id: proto.String(trip), TripUpdate: u})
 		}

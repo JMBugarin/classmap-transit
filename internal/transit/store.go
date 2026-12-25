@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/proto"
+	"math"
 	"time"
 )
 
@@ -163,6 +164,7 @@ func (s *Store) Process(ctx context.Context, j Job) error {
 				if u == nil {
 					continue
 				}
+				seen := map[uint32]bool{}
 				for i, st := range u.StopTimeUpdate {
 					ev := st.GetDeparture()
 					if ev == nil || ev.Time == nil {
@@ -177,7 +179,13 @@ func (s *Store) Process(ctx context.Context, j Job) error {
 						t := int64(u.GetTimestamp())
 						event = &t
 					}
-					_, e = tx.Exec(ctx, "INSERT INTO observations(generation,entity,sequence,trip,stop,predicted,event_time) VALUES($1,$2,$3,$4,$5,$6,$7)", j.Capture, en.GetId(), i, u.GetTrip().GetTripId(), st.GetStopId(), ev.GetTime(), event)
+					// The key needs a number of its own, so a missing or repeated stop sequence becomes a negative one.
+					sequence := -1 - i
+					if q := st.GetStopSequence(); st.StopSequence != nil && q <= math.MaxInt32 && !seen[q] {
+						seen[q] = true
+						sequence = int(q)
+					}
+					_, e = tx.Exec(ctx, "INSERT INTO observations(generation,entity,sequence,trip,stop,predicted,event_time) VALUES($1,$2,$3,$4,$5,$6,$7)", j.Capture, en.GetId(), sequence, u.GetTrip().GetTripId(), st.GetStopId(), ev.GetTime(), event)
 					if e != nil {
 						return e
 					}

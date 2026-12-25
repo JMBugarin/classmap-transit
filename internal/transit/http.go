@@ -29,15 +29,18 @@ type Departure struct {
 }
 
 // METRO's service day runs from 04:57 to 25:14, so a prediction before 3 AM belongs to the day before.
-// A trip can pass a stop twice under different signs; the nearest scheduled time tells which.
+// A trip can pass a stop twice under different signs. METRO's stop sequence tells which, or else the nearest scheduled time.
 const predictions = `WITH next AS (
-	SELECT trip,stop,predicted,event_time,to_timestamp(predicted) AT TIME ZONE (SELECT timezone FROM schedules ORDER BY imported_at DESC,id LIMIT 1) AS local
+	SELECT trip,sequence,stop,predicted,event_time,to_timestamp(predicted) AT TIME ZONE (SELECT timezone FROM schedules ORDER BY imported_at DESC,id LIMIT 1) AS local
 	FROM observations WHERE generation=$1 AND stop=$2 AND predicted>=$3 ORDER BY predicted,trip LIMIT $4)
-SELECT n.trip,t.route,s.headsign,n.stop,n.predicted,n.event_time
+SELECT n.trip,s.route,s.headsign,n.stop,n.predicted,n.event_time
 FROM next n
 CROSS JOIN LATERAL (SELECT date_trunc('day',n.local-interval '3 hours') AS start) day
-LEFT JOIN trips t ON t.version=schedule_on(day.start::date) AND t.id=n.trip
-LEFT JOIN LATERAL (SELECT headsign FROM stop_times WHERE version=t.version AND trip=t.id AND stop=n.stop ORDER BY abs(departure-extract(epoch FROM n.local-day.start)) LIMIT 1) s ON true
+LEFT JOIN LATERAL (
+	SELECT t.route,NULLIF(st.headsign,'') AS headsign
+	FROM trips t JOIN stop_times st ON (st.version,st.trip)=(t.version,t.id)
+	WHERE t.version=schedule_on(day.start::date) AND t.id=n.trip AND st.stop=n.stop
+	ORDER BY st.sequence=n.sequence DESC,abs(st.departure-extract(epoch FROM n.local-day.start)) LIMIT 1) s ON true
 ORDER BY n.predicted,n.trip`
 
 type Status struct {
@@ -310,7 +313,7 @@ func (s *Store) Scheduled(ctx context.Context, stop string, limit int, now time.
 	for back := 0; back < 7; back++ {
 		date := local.AddDate(0, 0, -back)
 		day := date.Format("2006-01-02")
-		rows, e := s.DB.Query(ctx, `SELECT t.id,t.route,st.headsign,st.departure FROM stop_times st JOIN trips t ON (t.version,t.id)=(st.version,st.trip) JOIN calendars c ON (c.version,c.id)=(t.version,t.service) LEFT JOIN calendar_dates cd ON (cd.version,cd.service,cd.date)=(c.version,c.id,$2::date) WHERE st.version=(SELECT schedule_on($2::date)) AND st.stop=$1 AND COALESCE(cd.added,($2::date BETWEEN c.start_date AND c.end_date AND c.weekdays[$3])) ORDER BY st.departure,t.id LIMIT 1000`, stop, day, int(date.Weekday())+1)
+		rows, e := s.DB.Query(ctx, `SELECT t.id,t.route,NULLIF(st.headsign,''),st.departure FROM stop_times st JOIN trips t ON (t.version,t.id)=(st.version,st.trip) JOIN calendars c ON (c.version,c.id)=(t.version,t.service) LEFT JOIN calendar_dates cd ON (cd.version,cd.service,cd.date)=(c.version,c.id,$2::date) WHERE st.version=(SELECT schedule_on($2::date)) AND st.stop=$1 AND COALESCE(cd.added,($2::date BETWEEN c.start_date AND c.end_date AND c.weekdays[$3])) ORDER BY st.departure,t.id LIMIT 1000`, stop, day, int(date.Weekday())+1)
 		if e != nil {
 			return nil, e
 		}

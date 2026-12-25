@@ -204,8 +204,8 @@ components:
       required: [trip, route, headsign, stop, time, event_time, kind]
       properties:
         trip: { type: string }
-        route: { type: [string, "null"], description: "METRO route id, which is also the number on the bus. Null when the trip is not in the imported schedule." }
-        headsign: { type: [string, "null"], description: "Where the bus goes from this stop: METRO's sign for the stop, without the route number. Null when unknown." }
+        route: { type: [string, "null"], description: "METRO route id, which is also the number on the bus. Null when the imported schedule does not have the trip at this stop." }
+        headsign: { type: [string, "null"], description: "Where the bus goes from this stop: METRO's sign for the stop, without the route number. Null with the route, or when METRO gives no sign." }
         stop: { type: string }
         time: { type: integer, format: int64 }
         event_time: { type: [integer, "null"], format: int64 }
