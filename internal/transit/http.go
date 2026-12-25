@@ -19,12 +19,30 @@ import (
 var Routes = []string{"/healthz", "/readyz", "/v1/feed-status", "/v1/departures", "/v1/observations", "/v1/ops", "/v1/admin/requeue", "/v1/activity", "/v1/room-feedback", "/v1/vehicles", "/v1/alerts"}
 
 type Departure struct {
-	Trip      string `json:"trip"`
-	Stop      string `json:"stop"`
-	Time      int64  `json:"time"`
-	EventTime *int64 `json:"event_time"`
-	Kind      string `json:"kind"`
+	Trip      string  `json:"trip"`
+	Route     *string `json:"route"`
+	Headsign  *string `json:"headsign"`
+	Stop      string  `json:"stop"`
+	Time      int64   `json:"time"`
+	EventTime *int64  `json:"event_time"`
+	Kind      string  `json:"kind"`
 }
+
+// METRO's service day runs from 04:57 to 25:14, so a prediction before 3 AM belongs to the day before.
+// A trip can pass a stop twice under different signs. METRO's stop sequence tells which, or else the nearest scheduled time.
+const predictions = `WITH next AS (
+	SELECT trip,sequence,stop,predicted,event_time,to_timestamp(predicted) AT TIME ZONE (SELECT timezone FROM schedules ORDER BY imported_at DESC,id LIMIT 1) AS local
+	FROM observations WHERE generation=$1 AND stop=$2 AND predicted>=$3 ORDER BY predicted,trip LIMIT $4)
+SELECT n.trip,s.route,s.headsign,n.stop,n.predicted,n.event_time
+FROM next n
+CROSS JOIN LATERAL (SELECT date_trunc('day',n.local-interval '3 hours') AS start) day
+LEFT JOIN LATERAL (
+	SELECT t.route,NULLIF(st.headsign,'') AS headsign
+	FROM trips t JOIN stop_times st ON (st.version,st.trip)=(t.version,t.id)
+	WHERE t.version=schedule_on(day.start::date) AND t.id=n.trip AND st.stop=n.stop
+	ORDER BY st.sequence=n.sequence DESC,abs(st.departure-extract(epoch FROM n.local-day.start)) LIMIT 1) s ON true
+ORDER BY n.predicted,n.trip`
+
 type Status struct {
 	Generation *int64     `json:"generation"`
 	Source     *int64     `json:"source_time"`
@@ -219,14 +237,14 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !a.Cache || !ok || !cached.expires.After(now) || firstHasPassed {
 		out = []Departure{}
 		if st.Generation != nil {
-			rows, e := a.Store.DB.Query(ctx, `SELECT trip,stop,predicted,event_time FROM observations WHERE generation=$1 AND stop=$2 AND predicted>=$3 ORDER BY predicted,trip LIMIT $4`, *st.Generation, stop, now.Unix(), limit)
+			rows, e := a.Store.DB.Query(ctx, predictions, *st.Generation, stop, now.Unix(), limit)
 			if e != nil {
 				fail(503, "database unavailable")
 				return
 			}
 			for rows.Next() {
 				var d Departure
-				if e = rows.Scan(&d.Trip, &d.Stop, &d.Time, &d.EventTime); e != nil {
+				if e = rows.Scan(&d.Trip, &d.Route, &d.Headsign, &d.Stop, &d.Time, &d.EventTime); e != nil {
 					rows.Close()
 					fail(503, "database unavailable")
 					return
@@ -295,21 +313,19 @@ func (s *Store) Scheduled(ctx context.Context, stop string, limit int, now time.
 	for back := 0; back < 7; back++ {
 		date := local.AddDate(0, 0, -back)
 		day := date.Format("2006-01-02")
-		// METRO publishes a schedule before it takes effect, so each service date uses the newest import that covers it.
-		rows, e := s.DB.Query(ctx, `SELECT t.id,st.departure FROM stop_times st JOIN trips t ON (t.version,t.id)=(st.version,st.trip) JOIN calendars c ON (c.version,c.id)=(t.version,t.service) LEFT JOIN calendar_dates cd ON (cd.version,cd.service,cd.date)=(c.version,c.id,$2::date) WHERE st.version=(SELECT s.id FROM schedules s WHERE EXISTS (SELECT 1 FROM calendars v WHERE v.version=s.id AND $2::date BETWEEN v.start_date AND v.end_date) OR EXISTS (SELECT 1 FROM calendar_dates a WHERE a.version=s.id AND a.date=$2::date AND a.added) ORDER BY s.imported_at DESC,s.id LIMIT 1) AND st.stop=$1 AND COALESCE(cd.added,($2::date BETWEEN c.start_date AND c.end_date AND c.weekdays[$3])) ORDER BY st.departure,t.id LIMIT 1000`, stop, day, int(date.Weekday())+1)
+		rows, e := s.DB.Query(ctx, `SELECT t.id,t.route,NULLIF(st.headsign,''),st.departure FROM stop_times st JOIN trips t ON (t.version,t.id)=(st.version,st.trip) JOIN calendars c ON (c.version,c.id)=(t.version,t.service) LEFT JOIN calendar_dates cd ON (cd.version,cd.service,cd.date)=(c.version,c.id,$2::date) WHERE st.version=(SELECT schedule_on($2::date)) AND st.stop=$1 AND COALESCE(cd.added,($2::date BETWEEN c.start_date AND c.end_date AND c.weekdays[$3])) ORDER BY st.departure,t.id LIMIT 1000`, stop, day, int(date.Weekday())+1)
 		if e != nil {
 			return nil, e
 		}
 		for rows.Next() {
-			var trip string
+			d := Departure{Stop: stop, Kind: "scheduled"}
 			var sec int
-			if e = rows.Scan(&trip, &sec); e != nil {
+			if e = rows.Scan(&d.Trip, &d.Route, &d.Headsign, &sec); e != nil {
 				rows.Close()
 				return nil, e
 			}
-			at := ServiceTime(date, sec, loc).Unix()
-			if at >= now.Unix() {
-				out = append(out, Departure{Trip: trip, Stop: stop, Time: at, Kind: "scheduled"})
+			if d.Time = ServiceTime(date, sec, loc).Unix(); d.Time >= now.Unix() {
+				out = append(out, d)
 			}
 		}
 		e = rows.Err()
