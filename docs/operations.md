@@ -217,7 +217,7 @@ The API stays on 127.0.0.1. The hosted web map (GitHub Pages) reaches it through
 - `GET /v1/maintenance`, a static file for the [outside check](#outside-check).
 - `POST`, `DELETE` and `OPTIONS /v1/activity`, for opt-in counting and its browser preflight. A preflight succeeds only from `ALLOWED_ORIGIN`.
 - `POST` and `OPTIONS /v1/room-feedback`, for room feedback (bodies up to 2 KB).
-- `GET /v1/sea`, for the wave and tide readings on the owner's portfolio. A separate container, `bay-readings`, answers it. Its code and `compose.yaml` are in [`sea/` of the portfolio repository](https://github.com/JMBugarin/portfolio/tree/32bb88e/sea), and it runs from `/opt/bay-readings` on the host. Only the ingress is with it on the `edge` network, so it cannot reach the API or PostgreSQL. When it is down, only this route fails, with a 502. The [outside check](#outside-check) does not cover it.
+- `GET /v1/sea`, for the wave and tide readings on the owner's portfolio. A separate container, `bay-readings`, answers it. Its code and `compose.yaml` are in [`sea/` of the portfolio repository](https://github.com/JMBugarin/portfolio/tree/32bb88e/sea), and it runs from `/opt/bay-readings` on the host. Only the ingress is with it on the `edge` network, so it cannot reach the API or PostgreSQL. When it is down or takes longer than 2 seconds, only this route fails. The [outside check](#outside-check) does not cover it.
 
 Other request bodies are capped at 1 KB, and everything else returns 404, so ops, admin and observations stay private. Caddy writes no access log, and the client address headers are dropped before the API.
 
