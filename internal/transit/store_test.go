@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	gtfs "github.com/MobilityData/gtfs-realtime-bindings/golang/gtfs"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/proto"
 	"net/http/httptest"
 	"os"
@@ -311,6 +312,31 @@ func TestPruneKeepsPublishedAndUnfinished(t *testing.T) {
 	}
 	if e = s.DB.QueryRow(ctx, "SELECT count(*) FROM observations WHERE generation=$1", current).Scan(&n); e != nil || n != 1 {
 		t.Fatal("current observations", n, e)
+	}
+}
+func TestPruneOutlastsStatementTimeout(t *testing.T) {
+	s, ns := setup(t)
+	ctx := context.Background()
+	old := time.Now().Add(-240 * time.Hour)
+	s.Now = func() time.Time { return old }
+	big := process(t, s, ns, capture(uint64(old.Unix()), "a"))
+	process(t, s, ns, capture(uint64(old.Unix()+1), "b"))
+	if _, e := s.DB.Exec(ctx, "INSERT INTO observations SELECT $1,'bulk',g,'trip','bulk',g,g FROM generate_series(1,300000) g", big); e != nil {
+		t.Fatal(e)
+	}
+	c := s.DB.Config()
+	c.ConnConfig.RuntimeParams["statement_timeout"] = "50"
+	db, e := pgxpool.NewWithConfig(ctx, c)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer db.Close()
+	if _, e = (&Store{DB: db, Now: s.Now}).Prune(ctx, time.Now().Add(-168*time.Hour), 1000); e != nil {
+		t.Fatal(e)
+	}
+	var n int
+	if e = s.DB.QueryRow(ctx, "SELECT count(*) FROM captures WHERE id=$1", big).Scan(&n); e != nil || n != 0 {
+		t.Fatal("capture not pruned", n, e)
 	}
 }
 func TestGenerationIDsSurviveRestore(t *testing.T) {
