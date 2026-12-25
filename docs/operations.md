@@ -33,7 +33,7 @@ docker compose run --rm -e RETAIN=168h api prune
 
 This deletes captures, plus their fetches, jobs, outcomes and observations, when nothing has fetched them within `RETAIN` (default 7 days, minimum 1 h). It keeps every published generation (`feed_state`) and every capture whose job is pending or running. It works in batches of 1,000 captures per transaction.
 
-On the host, `ops/maintain.sh` runs daily from `ops/systemd/transit-maintain.timer` (11:00 UTC). It deletes dumps older than 7 days but keeps the newest dump with a checksum file. If no such pair exists, it deletes nothing. It then takes a backup, prunes with `RETAIN=168h`, refreshes the schedule, and writes `status/maintenance.json`. The prune runs even when the backup fails, but the job then exits non-zero and leaves the old status file. `ops/backup.sh` refuses to start unless the free space is at least the database size plus 1 GB.
+On the host, `ops/maintain.sh` runs daily from `ops/systemd/transit-maintain.timer` (11:00 UTC). It deletes dumps older than 7 days but keeps the newest dump with a checksum file. If no such pair exists, it deletes nothing. It then adds the finished days to the [daily record](#daily-record), takes a backup, prunes with `RETAIN=168h`, refreshes the schedule, and writes `status/maintenance.json`. The prune runs even when the daily record or the backup fails, but the job then exits non-zero and leaves the old status file. `ops/backup.sh` refuses to start unless the free space is at least the database size plus 1 GB.
 
 Sizing, measured on the host from 2026-11-19 to 2026-12-07 at one poll per 60 s: about 1,440 captures a day and 1,800 observations per capture, and 46.7 million observations took 7.5 GB with their indexes. Seven days is therefore about 18 million observations (3 GB), and a daily dump of that is about 400 MB. With nine dumps, PostgreSQL's log, the images and the system, that is a little over half of the 20 GB volume.
 
@@ -59,6 +59,16 @@ The last two items come from `GET /v1/maintenance`, a small file that `maintain.
 A failure opens one issue labelled `outage` and assigned to the owner, which GitHub sends by email. A different problem while it is open adds a comment, and the next good check closes it. The open and close times of those issues are the outage record: `gh issue list --label outage --state all --limit 1000 --json title,createdAt,closedAt`. GitHub can start scheduled runs late.
 
 GitHub disables scheduled workflows in public repositories after 60 days of inactivity. When the latest commit on `main` is at least 50 days old, `ops/remind.sh` opens one `uptime-reminder` issue for the owner. It gives the stop date in UTC. Any commit to `main` before then prevents the check from stopping. The next scheduled run closes the reminder after a new commit. The reminder runs after outage reporting. If it fails, the run fails.
+
+## Daily record
+
+Retention deletes the polls after 7 days, so `ops/feed-days.sql` keeps one row per finished UTC day in the table `feed_days`: the new predictions published, and the seconds in which the newest ones were at most 90 s (`fresh`) and at most 15 minutes old by METRO's own timestamp. It fills in up to six days that an earlier run missed, and never changes a row. A day without predictions gets zeros. A day without a row was not measured. That happens after a restore, because the polls between the dump and the restore are lost.
+
+```
+docker compose exec db psql -U postgres -d transit -c 'SELECT * FROM feed_days ORDER BY day'
+```
+
+The API log has the reason for every failed poll. `ops/deploy.sh` appends it to `.deploy/api.log` before it replaces the container.
 
 ## Backup and restore
 

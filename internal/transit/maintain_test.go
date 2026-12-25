@@ -3,6 +3,8 @@ package transit
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestScheduleEndsAtTheFirstGap(t *testing.T) {
@@ -62,13 +67,113 @@ func TestScheduleEndsAtTheFirstGap(t *testing.T) {
 	}
 }
 
+func TestFeedDaysKeepFinishedDays(t *testing.T) {
+	s, _ := setup(t)
+	ctx := context.Background()
+	record, e := os.ReadFile("../../ops/feed-days.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	tx, e := s.DB.Begin(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tx.Rollback(ctx)
+	run := func(sql string, args ...any) {
+		t.Helper()
+		if _, e := tx.Exec(ctx, sql, args...); e != nil {
+			t.Fatal(e)
+		}
+	}
+	// This schema hides the real tables, the clock and the creation time of the database.
+	run(`CREATE SCHEMA mock; SET LOCAL search_path = mock, pg_catalog;
+		CREATE TABLE captures(id bigint, ns text, feed text, source_time bigint);
+		CREATE TABLE outcomes(capture bigint, outcome text, processed_at timestamptz);
+		CREATE FUNCTION now() RETURNS timestamptz LANGUAGE sql STABLE AS $$SELECT current_setting('mock.now')::timestamptz$$;
+		CREATE FUNCTION pg_stat_file(text) RETURNS TABLE(modification timestamptz) LANGUAGE sql STABLE AS $$SELECT current_setting('mock.created')::timestamptz$$`)
+	const noon = 12 * 3600
+	for id, c := range []struct {
+		at, source  int // seconds after 2031-03-07 began
+		ns, outcome string
+	}{
+		{-30, -40, "live", "published"},
+		{noon, noon - 10, "live", "published"},
+		{noon + 60, noon + 55, "live", "published"},
+		{noon + 120, noon + 115, "live", "late"},
+		{noon + 120, noon + 115, "replay-x", "published"},
+		{86370, 86365, "live", "published"},
+		{86430, 86425, "live", "published"},
+	} {
+		run("INSERT INTO captures VALUES($1,$2,'trips',extract(epoch FROM '2031-03-07Z'::timestamptz)::bigint+$3)", id, c.ns, c.source)
+		run("INSERT INTO outcomes VALUES($1,$2,'2031-03-07Z'::timestamptz+make_interval(secs => $3::int))", id, c.outcome, c.at)
+	}
+	// New predictions, seconds with the newest at most 90 s old, seconds at most 15 minutes old.
+	restored := []string{"2031-03-04 0 0 0", "2031-03-05 0 0 0", "2031-03-06 1 30 30"}
+	all := append([]string{"2031-03-02 0 0 0", "2031-03-03 0 0 0"}, append(restored, fmt.Sprintf("2031-03-07 3 %d %d", 50+60+85+30, 860+60+895+30))...)
+	for _, step := range []struct {
+		now, created string
+		want         []string
+	}{
+		{"2031-03-08 00:59Z", "2031-03-03 12:00Z", restored},
+		{"2031-03-08 01:00Z", "2031-01-01 12:00Z", all},
+		{"2031-03-08 23:00Z", "2031-01-01 12:00Z", all},
+	} {
+		run("SELECT set_config('mock.now',$1,true),set_config('mock.created',$2,true)", step.now, step.created)
+		run(string(record))
+		rows, e := tx.Query(ctx, "SELECT concat_ws(' ',day,published,fresh_seconds,within_15_min_seconds) FROM feed_days ORDER BY day")
+		if e != nil {
+			t.Fatal(e)
+		}
+		got, e := pgx.CollectRows(rows, pgx.RowTo[string])
+		if e != nil || !slices.Equal(got, step.want) {
+			t.Fatalf("at %s: %q %v, want %q", step.now, got, e, step.want)
+		}
+		if step.now == "2031-03-08 01:00Z" {
+			run("DELETE FROM outcomes; DELETE FROM captures")
+		}
+	}
+}
+
+func TestFeedDaysGiveUpOnALock(t *testing.T) {
+	s, _ := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	record, e := os.ReadFile("../../ops/feed-days.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.DB.Exec(ctx, "CREATE TABLE feed_days(LIKE captures)"); e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _, _ = s.DB.Exec(context.Background(), "DROP TABLE feed_days") })
+	holder, e := s.DB.Begin(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer holder.Rollback(ctx)
+	if _, e = holder.Exec(ctx, "LOCK feed_days IN SHARE MODE"); e != nil {
+		t.Fatal(e)
+	}
+	tx, e := s.DB.Begin(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tx.Rollback(ctx)
+	var pg *pgconn.PgError
+	if _, e = tx.Exec(ctx, strings.Replace(string(record), "'5s'", "'50ms'", 1)); !errors.As(e, &pg) || pg.Code != "55P03" {
+		t.Fatalf("got %v, want a lock timeout", e)
+	}
+}
+
 func TestMaintainOnANearlyFullDisk(t *testing.T) {
 	const stub = `#!/bin/sh
 case "$0 $*" in
 */df*) printf 'Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 20000000 1 %s 50%% /\n' "$FREE_KB" ;;
 *pg_database_size*) echo 5000000 ;;
+*ON_ERROR_STOP*) exit "$RECORD_EXIT" ;;
 *psql*) echo 2031-02-01 ;;
-*pg_dump*) echo dump; exit "$DUMP_EXIT" ;;
+*pg_dump*" --lock-wait-timeout=1min "*) echo dump; exit "$DUMP_EXIT" ;;
+*pg_dump*) echo "missing one-minute lock timeout" >&2; exit 1 ;;
 */shasum*) echo hash; exit "$HASH_EXIT" ;;
 *prune) echo pruned >> "$LOG" ;;
 esac
@@ -77,14 +182,15 @@ esac
 	for name, c := range map[string]struct {
 		free, dumpExit, hashExit, refreshExit string
 		newFiles                              int
-		backedUp, noPair                      bool
+		backedUp, noPair, noRecord            bool
 	}{
-		"room for a dump":    {"5000000", "0", "0", "0", 2, true, false},
-		"no room for a dump": {"4999999", "0", "0", "0", 0, false, false},
-		"dump fails":         {"5000000", "1", "0", "0", 0, false, false},
-		"checksum fails":     {"5000000", "0", "1", "0", 2, false, false},
-		"no complete dump":   {"4999999", "0", "0", "0", 0, false, true},
-		"refresh fails":      {"5000000", "0", "0", "1", 2, true, false},
+		"room for a dump":    {"5000000", "0", "0", "0", 2, true, false, false},
+		"no room for a dump": {"4999999", "0", "0", "0", 0, false, false, false},
+		"dump fails":         {"5000000", "1", "0", "0", 0, false, false, false},
+		"checksum fails":     {"5000000", "0", "1", "0", 2, false, false, false},
+		"no complete dump":   {"4999999", "0", "0", "0", 0, false, true, false},
+		"refresh fails":      {"5000000", "0", "0", "1", 2, true, false, false},
+		"daily record fails": {"5000000", "0", "0", "0", 2, true, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -102,7 +208,7 @@ esac
 					t.Fatal(e)
 				}
 			}
-			for _, f := range []string{"lib.sh", "backup.sh", "maintain.sh", "schedule-ends.sql"} {
+			for _, f := range []string{"lib.sh", "backup.sh", "maintain.sh", "schedule-ends.sql", "feed-days.sql"} {
 				b, e := os.ReadFile("../../ops/" + f)
 				if e != nil {
 					t.Fatal(e)
@@ -127,11 +233,15 @@ esac
 				}
 				wantOld = []string{newest, newest + ".sha256"}
 			}
+			finishes, recordExit := c.backedUp && !c.noRecord, "0"
+			if c.noRecord {
+				recordExit = "1"
+			}
 			started := time.Now().Unix()
 			cmd := exec.Command(filepath.Join(dir, "ops/maintain.sh"))
-			cmd.Env = append(os.Environ(), "PATH="+dir+"/bin:"+os.Getenv("PATH"), "LOG="+dir+"/log", "FREE_KB="+c.free, "DUMP_EXIT="+c.dumpExit, "HASH_EXIT="+c.hashExit)
+			cmd.Env = append(os.Environ(), "PATH="+dir+"/bin:"+os.Getenv("PATH"), "LOG="+dir+"/log", "FREE_KB="+c.free, "DUMP_EXIT="+c.dumpExit, "HASH_EXIT="+c.hashExit, "RECORD_EXIT="+recordExit)
 			out, e := cmd.CombinedOutput()
-			if (e == nil) != c.backedUp {
+			if (e == nil) != finishes {
 				t.Fatalf("%v\n%s", e, out)
 			}
 			if log, e := os.ReadFile(dir + "/log"); e != nil || strings.TrimSpace(string(log)) != "pruned" {
@@ -158,7 +268,7 @@ esac
 				t.Fatalf("%d new files, want %d; checksum file %v, want %v", created, c.newFiles, complete, c.backedUp)
 			}
 			b, e := os.ReadFile(dir + "/status/maintenance.json")
-			if (e == nil) != c.backedUp {
+			if (e == nil) != finishes {
 				t.Fatalf("status %q %v", b, e)
 			}
 			if e != nil {
