@@ -38,7 +38,10 @@ services:
       - ./ops/Caddyfile:/etc/caddy/Caddyfile:ro
       - ./status:/srv:ro
       - caddydata:/data
+    networks: [default, edge]
     depends_on: [api]
+networks:
+  edge:
 volumes:
   pgdata:
   caddydata:

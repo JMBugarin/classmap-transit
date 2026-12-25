@@ -29,6 +29,7 @@
 		path /v1/maintenance
 		method GET
 	}
+	@bay `method('GET') && {uri}.matches('^/v1/sea([?]|$)')`
 	handle @maintenance {
 		root * /srv
 		rewrite * /maintenance.json
@@ -59,6 +60,22 @@
 		reverse_proxy api:8080 {
 			header_up -X-Forwarded-For
 			header_up -X-Real-IP
+		}
+	}
+	handle @bay {
+		request_body {
+			max_size 1KB
+		}
+		reverse_proxy bay-readings:8080 {
+			header_up -X-Forwarded-For
+			header_up -X-Real-IP
+			unhealthy_request_count 100
+			transport http {
+				dial_timeout 1s
+				keepalive off
+				response_header_timeout 2s
+				read_timeout 2s
+			}
 		}
 	}
 	handle {
