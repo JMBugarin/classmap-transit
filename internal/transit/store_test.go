@@ -357,12 +357,31 @@ func TestMigrationWaitsWithoutBlockingReads(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	if _, e = s.Status(ctx); e != nil {
+	quick, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, e = s.Status(quick); e != nil {
 		t.Error("feed status blocked by a waiting migration:", e)
 	}
 	_ = importing.Rollback(ctx)
 	if e = <-migrated; e != nil {
 		t.Fatal(e)
+	}
+}
+func TestMigrationGivesUpBehindALongPrune(t *testing.T) {
+	s, _ := setup(t)
+	ctx := context.Background()
+	pruning, e := s.DB.Begin(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer pruning.Rollback(ctx)
+	if _, e = pruning.Exec(ctx, "LOCK TABLE observations IN ROW EXCLUSIVE MODE"); e != nil {
+		t.Fatal(e)
+	}
+	limited, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if e = s.Migrate(limited); e == nil || !strings.Contains(e.Error(), "lock timeout") {
+		t.Fatalf("got %v, want a lock timeout", e)
 	}
 }
 func TestGenerationIDsSurviveRestore(t *testing.T) {
