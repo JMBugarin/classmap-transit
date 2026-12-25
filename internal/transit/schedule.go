@@ -180,6 +180,9 @@ func (s *Store) ImportSchedule(ctx context.Context, raw []byte) (string, error) 
 		}
 		rows = append(rows, []any{id, r["trip_id"], r["stop_id"], int32(seq), int32(sec)})
 	}
+	if len(rows) == 0 {
+		return "", errors.New("no stop times")
+	}
 	if e = copyRows("stop_times", []string{"version", "trip", "stop", "sequence", "departure"}, rows); e != nil {
 		return "", e
 	}

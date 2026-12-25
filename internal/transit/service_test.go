@@ -263,6 +263,31 @@ func TestReimportedScheduleIsNewestAgain(t *testing.T) {
 	}
 }
 
+func TestScheduleWithoutStopTimesIsRefused(t *testing.T) {
+	s, _ := setup(t)
+	full := gtfsZip(t, "20340101", "20340301", "08:00:00")
+	r, e := zip.NewReader(bytes.NewReader(full), int64(len(full)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	var b bytes.Buffer
+	z := zip.NewWriter(&b)
+	for _, f := range r.File {
+		if f.Name == "stop_times.txt" {
+			continue
+		}
+		if e = z.Copy(f); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if e = z.Close(); e != nil {
+		t.Fatal(e)
+	}
+	if id, e := s.ImportSchedule(context.Background(), b.Bytes()); e == nil {
+		t.Fatalf("imported %s", id)
+	}
+}
+
 func FuzzParseTime(f *testing.F) {
 	for _, s := range []string{"00:00:00", "24:05:00", "167:59:59", "1:2", "a:b:c"} {
 		f.Add(s)
