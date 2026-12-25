@@ -218,7 +218,7 @@ The API stays on 127.0.0.1. The hosted web map (GitHub Pages) reaches it through
 - `POST`, `DELETE` and `OPTIONS /v1/activity`, for opt-in counting and its browser preflight. A preflight succeeds only from `ALLOWED_ORIGIN`.
 - `POST` and `OPTIONS /v1/room-feedback`, for room feedback (bodies up to 2 KB).
 
-Other request bodies are capped at 1 KB, and everything else returns 404, so ops, admin and observations stay private. Caddy writes no access log, and the client address headers are dropped before the API.
+Other request bodies are capped at 1 KB, and everything else returns 404, so ops, admin and observations stay private. Caddy writes no access log, and the client address headers are dropped before the API. When a backend does not answer, Caddy logs the failed request without the client's address or headers.
 
 Setup:
 

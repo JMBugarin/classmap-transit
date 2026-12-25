@@ -1,5 +1,14 @@
 {
 	admin off
+	# Caddy logs a request that fails, such as one to a stopped backend.
+	log {
+		format filter {
+			request>remote_ip delete
+			request>remote_port delete
+			request>client_ip delete
+			request>headers delete
+		}
+	}
 }
 
 {$PUBLIC_HOST} {
