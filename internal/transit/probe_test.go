@@ -126,3 +126,44 @@ esac
 		})
 	}
 }
+
+func TestUptimeReminderOncePerCommit(t *testing.T) {
+	const gh = `#!/bin/sh
+case "$*" in
+"issue list --label uptime-reminder --state all --limit 1 "*) echo "$ISSUES" ;;
+*) printf '%s|' "$@"; echo ;;
+esac
+`
+	const open = `[{"number":8,"state":"OPEN","body":"Last commit: abc"}]`
+	const create = "label|create|uptime-reminder|--force|\n" +
+		"issue|create|--title|Transit uptime check stops on 2024-03-01 UTC|--label|uptime-reminder|--assignee|owner|--body|GitHub stops this check on 2024-03-01 UTC, 60 days after the last commit. Any commit to main before then prevents this. Last commit: abc|\n"
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"gh":   gh,
+		"git":  "#!/bin/sh\necho \"$COMMIT 1704067200\"\n",
+		"date": "#!/bin/sh\necho \"$NOW\"\n",
+	} {
+		if e := os.WriteFile(dir+"/"+name, []byte(body), 0o755); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for name, c := range map[string]struct {
+		age                  int
+		commit, issues, want string
+	}{
+		"too early":       {50*86400 - 1, "abc", "[]", ""},
+		"day 50":          {50 * 86400, "abc", "[]", create},
+		"already open":    {51 * 86400, "abc", open, ""},
+		"manually closed": {52 * 86400, "abc", strings.Replace(open, "OPEN", "CLOSED", 1), ""},
+		"new commit":      {0, "def", open, "issue|close|8|\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.Command("../../ops/remind.sh")
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "GITHUB_REPOSITORY_OWNER=owner",
+				fmt.Sprintf("NOW=%d", 1704067200+c.age), "COMMIT="+c.commit, "ISSUES="+c.issues)
+			if out, e := cmd.CombinedOutput(); e != nil || string(out) != c.want {
+				t.Fatalf("got %q (%v), want %q", out, e, c.want)
+			}
+		})
+	}
+}

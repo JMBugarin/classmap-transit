@@ -56,7 +56,9 @@ Old predictions with current vehicles mean this service has stopped storing them
 
 The last two lines come from `GET /v1/maintenance`, a small file that `maintain.sh` writes only when it reaches its end. Caddy serves it straight from `status/`, so it answers even when the API is down. Its `schedule_ends` is the last day covered without a gap (`ops/schedule-ends.sql`).
 
-A failure opens one issue labelled `outage` and assigned to the owner, which GitHub sends by email. A different problem while it is open adds a comment, and the next good check closes it. The open and close times of those issues are the outage record: `gh issue list --label outage --state all --json title,createdAt,closedAt`. GitHub can start scheduled runs late and disables them after 60 days without a commit.
+A failure opens one issue labelled `outage` and assigned to the owner, which GitHub sends by email. A different problem while it is open adds a comment, and the next good check closes it. The open and close times of those issues are the outage record: `gh issue list --label outage --state all --json title,createdAt,closedAt`. GitHub can start scheduled runs late.
+
+GitHub disables scheduled workflows in public repositories after 60 days of inactivity. When the latest commit on `main` is at least 50 days old, `ops/remind.sh` opens one `uptime-reminder` issue for the owner. It gives the stop date in UTC. Any commit to `main` before then prevents the check from stopping. The next scheduled run closes the reminder after a new commit. The reminder runs after outage reporting. If it fails, the run fails.
 
 ## Backup and restore
 

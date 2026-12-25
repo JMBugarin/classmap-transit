@@ -18,3 +18,5 @@ jobs:
       - uses: actions/checkout@v4
       # One issue per outage: opening it emails the owner, and its open and close times are the record.
       - run: ops/report.sh https://32-188-109-110.sslip.io
+      - run: ops/remind.sh
+        if: ${{ !cancelled() && github.event_name == 'schedule' }}
