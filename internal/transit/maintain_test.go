@@ -16,18 +16,21 @@ case "$0 $*" in
 */df*) printf 'Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 20000000 1 %s 50%% /\n' "$FREE_KB" ;;
 *pg_database_size*) echo 5000000 ;;
 *pg_dump*) echo dump; exit "$DUMP_EXIT" ;;
+*/shasum*) echo hash; exit "$HASH_EXIT" ;;
 *prune) echo pruned >> "$LOG" ;;
 esac
 `
 	const newest, expired, partial = "transit-20310107T110000Z.dump", "transit-20310106T110000Z.dump", "transit-20310108T110000Z.dump"
 	for name, c := range map[string]struct {
-		free, dumpExit   string
-		backedUp, noPair bool
+		free, dumpExit, hashExit string
+		newFiles                 int
+		backedUp, noPair         bool
 	}{
-		"room for a dump":    {"5000000", "0", true, false},
-		"no room for a dump": {"4999999", "0", false, false},
-		"dump fails":         {"5000000", "1", false, false},
-		"no complete dump":   {"4999999", "0", false, true},
+		"room for a dump":    {"5000000", "0", "0", 2, true, false},
+		"no room for a dump": {"4999999", "0", "0", 0, false, false},
+		"dump fails":         {"5000000", "1", "0", 0, false, false},
+		"checksum fails":     {"5000000", "0", "1", 2, false, false},
+		"no complete dump":   {"4999999", "0", "0", 0, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -52,8 +55,9 @@ esac
 				}
 				write("ops/"+f, string(b), 0o755, 0)
 			}
-			write("bin/docker", stub, 0o755, 0)
-			write("bin/df", stub, 0o755, 0)
+			for _, tool := range []string{"docker", "df", "shasum"} {
+				write("bin/"+tool, stub, 0o755, 0)
+			}
 			write(".deploy/current", "tag\n", 0o644, 0)
 			day := 24 * time.Hour
 			const orphan = "transit-20310109T110000Z.dump.sha256"
@@ -68,7 +72,7 @@ esac
 				wantOld = []string{newest, newest + ".sha256"}
 			}
 			cmd := exec.Command(filepath.Join(dir, "ops/maintain.sh"))
-			cmd.Env = append(os.Environ(), "PATH="+dir+"/bin:"+os.Getenv("PATH"), "LOG="+dir+"/log", "FREE_KB="+c.free, "DUMP_EXIT="+c.dumpExit)
+			cmd.Env = append(os.Environ(), "PATH="+dir+"/bin:"+os.Getenv("PATH"), "LOG="+dir+"/log", "FREE_KB="+c.free, "DUMP_EXIT="+c.dumpExit, "HASH_EXIT="+c.hashExit)
 			out, e := cmd.CombinedOutput()
 			if (e == nil) != c.backedUp {
 				t.Fatalf("%v\n%s", e, out)
@@ -77,7 +81,7 @@ esac
 				t.Fatalf("prune did not run once: %q %v\n%s", log, e, out)
 			}
 			var old []string
-			created := 0
+			created, complete := 0, false
 			files, e := os.ReadDir(dir + "/backups")
 			if e != nil {
 				t.Fatal(e)
@@ -87,13 +91,14 @@ esac
 					old = append(old, f.Name())
 				} else {
 					created++
+					complete = complete || strings.HasSuffix(f.Name(), ".sha256")
 				}
 			}
 			if !slices.Equal(old, wantOld) {
 				t.Fatalf("kept %v, want %v", old, wantOld)
 			}
-			if want := map[bool]int{true: 2, false: 0}[c.backedUp]; created != want {
-				t.Fatalf("%d new files, want %d", created, want)
+			if created != c.newFiles || complete != c.backedUp {
+				t.Fatalf("%d new files, want %d; checksum file %v, want %v", created, c.newFiles, complete, c.backedUp)
 			}
 		})
 	}

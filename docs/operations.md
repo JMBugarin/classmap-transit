@@ -35,7 +35,7 @@ This deletes captures, plus their fetches, jobs, outcomes and observations, when
 
 On the host, `ops/maintain.sh` runs daily from `ops/systemd/transit-maintain.timer` (11:00 UTC). It deletes dumps older than 7 days but keeps the newest dump with a checksum file. If no such pair exists, it deletes nothing. It then takes a backup and prunes with `RETAIN=168h`. The prune runs even when the backup fails, but the job then exits non-zero. `ops/backup.sh` refuses to start unless the free space is at least the database size plus 1 GB.
 
-Sizing, measured on the host from 2026-11-19 to 2026-12-07 at one poll per 60 s: about 1,440 captures a day and 1,800 observations per capture, and 46.7 million observations took 7.5 GB with their indexes. Seven days is therefore about 18 million observations (3 GB), and a daily dump of that is about 400 MB. With eight dumps, PostgreSQL's log, the images and the system, that is a little over half of the 20 GB volume.
+Sizing, measured on the host from 2026-11-19 to 2026-12-07 at one poll per 60 s: about 1,440 captures a day and 1,800 observations per capture, and 46.7 million observations took 7.5 GB with their indexes. Seven days is therefore about 18 million observations (3 GB), and a daily dump of that is about 400 MB. With nine dumps, PostgreSQL's log, the images and the system, that is a little over half of the 20 GB volume.
 
 ## Backup and restore
 
