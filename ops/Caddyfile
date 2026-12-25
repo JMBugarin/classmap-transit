@@ -19,7 +19,7 @@
 		path /v1/maintenance
 		method GET
 	}
-	@bay `method('GET') && {path} == '/v1/sea'`
+	@bay `method('GET') && {uri}.matches('^/v1/sea([?]|$)')`
 	handle @maintenance {
 		root * /srv
 		rewrite * /maintenance.json
@@ -62,7 +62,9 @@
 			unhealthy_request_count 100
 			transport http {
 				dial_timeout 1s
+				keepalive off
 				response_header_timeout 2s
+				read_timeout 2s
 			}
 		}
 	}
