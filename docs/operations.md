@@ -39,24 +39,24 @@ Sizing, measured on the host from 2026-11-19 to 2026-12-07 at one poll per 60 s:
 
 ## Schedule refresh
 
-One METRO file holds one season: the autumn 2026 file covers 2026-09-10 to 2026-12-16 and the winter file 2026-12-17 to 2027-02-24. METRO also replaces the file within a season: the autumn one changed until 2026-10-01. `ops/schedule.sh` downloads `https://developer.scmetro.org/gtfs.zip` and compares its SHA-256 with the newest schedule id in PostgreSQL. It imports the file if they differ or the database has no schedule. This also restores a missing schedule after a database restore. For each service date the scheduled fallback uses the newest import that covers it, by calendar range or by an added date, so a file published early does not hide the current schedule. If METRO goes back to an earlier file, importing it again makes it the newest. A failed refresh is logged and does not stop the rest of the job.
+One METRO file holds one season: the autumn 2026 file covers 2026-09-10 to 2026-12-16 and the winter file 2026-12-17 to 2027-02-24. METRO also replaces the file within a season: the autumn one changed until 2026-10-01. `ops/schedule.sh` downloads `https://developer.scmetro.org/gtfs.zip` and compares its SHA-256 with the newest schedule id in PostgreSQL. It imports the file if they differ or the database has no schedule. This also restores a missing schedule after a database restore. For each service date the scheduled fallback uses the newest import that covers it, by calendar range or by an added date, so a file published early does not hide the current schedule. If METRO goes back to an earlier file, importing it again makes it the newest. A failed refresh is logged and does not stop the rest of the job. The outside check reports it after three days without a good one.
 
-Each import adds about 60 MB, and old versions are kept. A handful a season is fine. If METRO starts changing the file every day, delete old versions. The daily backup starts to refuse for lack of space long before the volume is full.
+Each import adds about 60 MB, and old versions are kept. A handful a season is fine. If METRO starts changing the file every day, delete old versions. The daily backup starts to refuse for lack of space long before the volume is full, and the outside check then reports that maintenance has not finished.
 
 ## Outside check
 
 `.github/workflows/uptime.yml` runs `ops/probe.sh` against the public address every 15 minutes. It reports a problem when:
 
 - feed status, vehicles or departures do not answer after three tries;
-- predictions or vehicles are more than 15 minutes old by METRO's own timestamp (METRO's own gaps reached 12 minutes between 2026-11-17 and 2026-12-07);
+- predictions or vehicles are more than 15 minutes old by METRO's own timestamp;
 - `maintain.sh` has not finished for 26 hours, or the disk is 80% full;
-- no imported schedule covers today.
+- METRO's schedule file was last checked three or more days ago, or no imported schedule covers today.
 
-Old predictions with current vehicles mean this service has stopped storing them. If both are old, METRO's feeds or the host's outbound network are down, so check METRO's feed first.
+A METRO failure can open an issue too. From 2026-11-17 to 2026-12-07 its longest gaps in usable predictions were 21 minutes (2026-11-19 08:01 to 08:22 UTC) and 12 minutes. Old predictions with current vehicles mean that METRO's trips feed has stalled or that this service has stopped storing it, so check METRO's trips URL and the API log first. If both are old, METRO's feeds or the host's outbound network are down.
 
-The last two lines come from `GET /v1/maintenance`, a small file that `maintain.sh` writes only when it reaches its end. Caddy serves it straight from `status/`, so it answers even when the API is down. Its `schedule_ends` is the last day covered without a gap (`ops/schedule-ends.sql`).
+The last two items come from `GET /v1/maintenance`, a small file that `maintain.sh` writes only when it reaches its end. Caddy serves it straight from `status/`, so it answers even when the API is down. Its `schedule_ends` is the last day covered without a gap (`ops/schedule-ends.sql`).
 
-A failure opens one issue labelled `outage` and assigned to the owner, which GitHub sends by email. A different problem while it is open adds a comment, and the next good check closes it. The open and close times of those issues are the outage record: `gh issue list --label outage --state all --json title,createdAt,closedAt`. GitHub can start scheduled runs late.
+A failure opens one issue labelled `outage` and assigned to the owner, which GitHub sends by email. A different problem while it is open adds a comment, and the next good check closes it. The open and close times of those issues are the outage record: `gh issue list --label outage --state all --limit 1000 --json title,createdAt,closedAt`. GitHub can start scheduled runs late.
 
 GitHub disables scheduled workflows in public repositories after 60 days of inactivity. When the latest commit on `main` is at least 50 days old, `ops/remind.sh` opens one `uptime-reminder` issue for the owner. It gives the stop date in UTC. Any commit to `main` before then prevents the check from stopping. The next scheduled run closes the reminder after a new commit. The reminder runs after outage reporting. If it fails, the run fails.
 
