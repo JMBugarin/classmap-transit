@@ -7,6 +7,8 @@ state=${DEPLOY_STATE:-.deploy}
 mkdir -p "$state"
 docker image inspect "classmap-transit:$tag" >/dev/null
 prev=$(cat "$state/current" 2>/dev/null || true)
+# The log has the reason for every failed poll, and it goes away with the container.
+dc logs --timestamps --no-log-prefix api >> "$state/api.log" 2>/dev/null || true
 TAG=$tag dc up -d --no-build api
 for _ in $(seq 1 60); do
   if curl -sf http://127.0.0.1:${API_PORT:-8080}/readyz >/dev/null; then

@@ -15,6 +15,7 @@ if [ -n "$newest" ]; then
   find "$dir" -name '*.dump*' -mtime +"${KEEP_DAYS:-7}" ! -name "$(basename "$newest" .sha256)*" -delete
 fi
 ok=1
+dc exec -T db psql -qU postgres -d "${DB_NAME:-transit}" -v ON_ERROR_STOP=1 < ops/feed-days.sql || ok=
 ops/backup.sh || ok=
 TAG=$tag dc run --rm --no-deps -e RETAIN="${RETAIN:-168h}" api prune || ok=
 checked=${DEPLOY_STATE:-.deploy}/schedule-checked
