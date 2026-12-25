@@ -62,7 +62,7 @@ GitHub disables scheduled workflows in public repositories after 60 days of inac
 
 ## Daily record
 
-Retention deletes the polls after 7 days, so `ops/feed-days.sql` keeps one row per finished UTC day in the table `feed_days`: the new predictions published, and the seconds in which the newest ones were at most 90 s (`fresh`) and at most 15 minutes old by METRO's own timestamp. It fills in up to six days that an earlier run missed, and never changes a row. A day without predictions gets zeros.
+Retention deletes the polls after 7 days, so `ops/feed-days.sql` keeps one row per finished UTC day in the table `feed_days`: the new predictions published, and the seconds in which the newest ones were at most 90 s (`fresh`) and at most 15 minutes old by METRO's own timestamp. It fills in up to six days that an earlier run missed, and never changes a row. A day without predictions gets zeros. A day without a row was not measured. That happens after a restore, because the polls between the dump and the restore are lost.
 
 ```
 docker compose exec db psql -U postgres -d transit -c 'SELECT * FROM feed_days ORDER BY day'
