@@ -3,6 +3,8 @@ package transit
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestScheduleEndsAtTheFirstGap(t *testing.T) {
@@ -82,11 +85,15 @@ func TestFeedDaysKeepFinishedDays(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	// Temporary tables hide the real ones for this transaction.
-	run("CREATE TEMP TABLE captures(id bigint, ns text, feed text, source_time bigint) ON COMMIT DROP; CREATE TEMP TABLE outcomes(capture bigint, outcome text, processed_at timestamptz) ON COMMIT DROP")
+	// This schema hides the real tables, the clock and the creation time of the database.
+	run(`CREATE SCHEMA mock; SET LOCAL search_path = mock, pg_catalog;
+		CREATE TABLE captures(id bigint, ns text, feed text, source_time bigint);
+		CREATE TABLE outcomes(capture bigint, outcome text, processed_at timestamptz);
+		CREATE FUNCTION now() RETURNS timestamptz LANGUAGE sql STABLE AS $$SELECT current_setting('mock.now')::timestamptz$$;
+		CREATE FUNCTION pg_stat_file(text) RETURNS TABLE(modification timestamptz) LANGUAGE sql STABLE AS $$SELECT current_setting('mock.created')::timestamptz$$`)
 	const noon = 12 * 3600
 	for id, c := range []struct {
-		at, source  int // seconds after yesterday began
+		at, source  int // seconds after 2031-03-07 began
 		ns, outcome string
 	}{
 		{-30, -40, "live", "published"},
@@ -97,24 +104,64 @@ func TestFeedDaysKeepFinishedDays(t *testing.T) {
 		{86370, 86365, "live", "published"},
 		{86430, 86425, "live", "published"},
 	} {
-		run("INSERT INTO captures VALUES($1,$2,'trips',extract(epoch FROM date_trunc('day',now(),'UTC'))::bigint-86400+$3)", id, c.ns, c.source)
-		run("INSERT INTO outcomes VALUES($1,$2,date_trunc('day',now(),'UTC')+make_interval(secs => $3::int-86400))", id, c.outcome, c.at)
+		run("INSERT INTO captures VALUES($1,$2,'trips',extract(epoch FROM '2031-03-07Z'::timestamptz)::bigint+$3)", id, c.ns, c.source)
+		run("INSERT INTO outcomes VALUES($1,$2,'2031-03-07Z'::timestamptz+make_interval(secs => $3::int))", id, c.outcome, c.at)
 	}
-	// Days ago, new predictions, seconds with the newest at most 90 s old, seconds at most 15 minutes old.
-	want := [][4]int{{1, 3, 50 + 60 + 85 + 30, 860 + 60 + 895 + 30}, {2, 1, 30, 30}, {3}, {4}, {5}, {6}}
-	for _, step := range []string{"first run", "after the polls are deleted"} {
+	// New predictions, seconds with the newest at most 90 s old, seconds at most 15 minutes old.
+	restored := []string{"2031-03-04 0 0 0", "2031-03-05 0 0 0", "2031-03-06 1 30 30"}
+	all := append([]string{"2031-03-02 0 0 0", "2031-03-03 0 0 0"}, append(restored, fmt.Sprintf("2031-03-07 3 %d %d", 50+60+85+30, 860+60+895+30))...)
+	for _, step := range []struct {
+		now, created string
+		want         []string
+	}{
+		{"2031-03-08 00:59Z", "2031-03-03 12:00Z", restored},
+		{"2031-03-08 01:00Z", "2031-01-01 12:00Z", all},
+		{"2031-03-08 23:00Z", "2031-01-01 12:00Z", all},
+	} {
+		run("SELECT set_config('mock.now',$1,true),set_config('mock.created',$2,true)", step.now, step.created)
 		run(string(record))
-		rows, e := tx.Query(ctx, "SELECT (now() AT TIME ZONE 'UTC')::date-day,published,fresh_seconds,within_15_min_seconds FROM feed_days ORDER BY 1")
+		rows, e := tx.Query(ctx, "SELECT concat_ws(' ',day,published,fresh_seconds,within_15_min_seconds) FROM feed_days ORDER BY day")
 		if e != nil {
 			t.Fatal(e)
 		}
-		got, e := pgx.CollectRows(rows, func(r pgx.CollectableRow) (d [4]int, e error) {
-			return d, r.Scan(&d[0], &d[1], &d[2], &d[3])
-		})
-		if e != nil || !slices.Equal(got, want) {
-			t.Fatalf("%s: %v %v, want %v", step, got, e, want)
+		got, e := pgx.CollectRows(rows, pgx.RowTo[string])
+		if e != nil || !slices.Equal(got, step.want) {
+			t.Fatalf("at %s: %q %v, want %q", step.now, got, e, step.want)
 		}
-		run("DELETE FROM outcomes; DELETE FROM captures")
+		if step.now == "2031-03-08 01:00Z" {
+			run("DELETE FROM outcomes; DELETE FROM captures")
+		}
+	}
+}
+
+func TestFeedDaysGiveUpOnALock(t *testing.T) {
+	s, _ := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	record, e := os.ReadFile("../../ops/feed-days.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = s.DB.Exec(ctx, "CREATE TABLE feed_days(LIKE captures)"); e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _, _ = s.DB.Exec(context.Background(), "DROP TABLE feed_days") })
+	holder, e := s.DB.Begin(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer holder.Rollback(ctx)
+	if _, e = holder.Exec(ctx, "LOCK feed_days IN SHARE MODE"); e != nil {
+		t.Fatal(e)
+	}
+	tx, e := s.DB.Begin(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tx.Rollback(ctx)
+	var pg *pgconn.PgError
+	if _, e = tx.Exec(ctx, strings.Replace(string(record), "'5s'", "'50ms'", 1)); !errors.As(e, &pg) || pg.Code != "55P03" {
+		t.Fatalf("got %v, want a lock timeout", e)
 	}
 }
 
