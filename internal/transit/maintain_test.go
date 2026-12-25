@@ -21,12 +21,13 @@ esac
 `
 	const newest, expired, partial = "transit-20310107T110000Z.dump", "transit-20310106T110000Z.dump", "transit-20310108T110000Z.dump"
 	for name, c := range map[string]struct {
-		free, dumpExit string
-		backedUp       bool
+		free, dumpExit   string
+		backedUp, noPair bool
 	}{
-		"room for a dump":    {"5000000", "0", true},
-		"no room for a dump": {"4999999", "0", false},
-		"dump fails":         {"5000000", "1", false},
+		"room for a dump":    {"5000000", "0", true, false},
+		"no room for a dump": {"4999999", "0", false, false},
+		"dump fails":         {"5000000", "1", false, false},
+		"no complete dump":   {"4999999", "0", false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -55,8 +56,16 @@ esac
 			write("bin/df", stub, 0o755, 0)
 			write(".deploy/current", "tag\n", 0o644, 0)
 			day := 24 * time.Hour
-			for file, age := range map[string]time.Duration{expired: 30 * day, expired + ".sha256": 30 * day, newest: 20 * day, newest + ".sha256": 20 * day, partial: 10 * day} {
-				write("backups/"+file, "x", 0o644, age)
+			const orphan = "transit-20310109T110000Z.dump.sha256"
+			write("backups/"+orphan, "x", 0o644, 9*day)
+			write("backups/"+partial, "x", 0o644, 10*day)
+			wantOld := []string{partial, orphan}
+			if !c.noPair {
+				for file, age := range map[string]time.Duration{expired: 30 * day, newest: 20 * day} {
+					write("backups/"+file, "x", 0o644, age)
+					write("backups/"+file+".sha256", "x", 0o644, age)
+				}
+				wantOld = []string{newest, newest + ".sha256"}
 			}
 			cmd := exec.Command(filepath.Join(dir, "ops/maintain.sh"))
 			cmd.Env = append(os.Environ(), "PATH="+dir+"/bin:"+os.Getenv("PATH"), "LOG="+dir+"/log", "FREE_KB="+c.free, "DUMP_EXIT="+c.dumpExit)
@@ -80,8 +89,8 @@ esac
 					created++
 				}
 			}
-			if !slices.Equal(old, []string{newest, newest + ".sha256"}) {
-				t.Fatalf("kept %v, want only %s", old, newest)
+			if !slices.Equal(old, wantOld) {
+				t.Fatalf("kept %v, want %v", old, wantOld)
 			}
 			if want := map[bool]int{true: 2, false: 0}[c.backedUp]; created != want {
 				t.Fatalf("%d new files, want %d", created, want)
