@@ -1,6 +1,6 @@
 # Operations
 
-Single-host deployment: one Linux VM running `compose.yaml` (PostgreSQL 17.12 plus the API image). It runs on one EC2 t4g.small in us-west-2 since 2026-11-17 (see Cloud deployment below). Local drill results are in `docs/evidence/operations/`, cloud results in `docs/evidence/cloud/`.
+Single-host deployment: one Linux VM running `compose.yaml` (PostgreSQL 17.12 plus the API image). It runs on one EC2 t4g.small in us-west-2 since 2026-11-17 (see Cloud deployment below). Local drill results are in `docs/evidence/operations/`, cloud results in `docs/evidence/cloud/`, and the 30-day records in [`docs/evidence/beta/`](evidence/beta/window-1.md).
 
 ## Images
 
