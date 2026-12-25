@@ -339,6 +339,14 @@ func TestPruneOutlastsStatementTimeout(t *testing.T) {
 		t.Fatal("capture not pruned", n, e)
 	}
 }
+func TestVanishedClientIsDroppedWithinAMinute(t *testing.T) {
+	s, _ := setup(t)
+	var seconds int
+	if e := s.DB.QueryRow(context.Background(), "SELECT current_setting('tcp_keepalives_idle')::int+current_setting('tcp_keepalives_interval')::int*current_setting('tcp_keepalives_count')::int").Scan(&seconds); e != nil || seconds > 60 {
+		t.Fatalf("a vanished client keeps its locks for %d s (%v)", seconds, e)
+	}
+}
+
 func TestMigrationWaitsWithoutBlockingReads(t *testing.T) {
 	s, _ := setup(t)
 	ctx := context.Background()
