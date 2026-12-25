@@ -94,14 +94,24 @@ func (s *Store) ImportSchedule(ctx context.Context, raw []byte) (string, error) 
 	if e != nil {
 		return "", e
 	}
-	if tag.RowsAffected() == 0 {
+	again := tag.RowsAffected() == 0
+	if again {
 		// METRO went back to an earlier file, so it is the newest import again.
 		if _, e = tx.Exec(ctx, "UPDATE schedules SET imported_at=now() WHERE id=$1", id); e != nil {
 			return "", e
 		}
-		return id, tx.Commit(ctx)
+		// Imported before version 7, without signs.
+		if tag, e = tx.Exec(ctx, "DELETE FROM stop_times WHERE version=$1 AND headsign IS NULL", id); e != nil {
+			return "", e
+		}
+		if tag.RowsAffected() == 0 {
+			return id, tx.Commit(ctx)
+		}
 	}
 	copyRows := func(table string, cols []string, rows [][]any) error {
+		if again && table != "stop_times" {
+			return nil
+		}
 		_, err := tx.CopyFrom(ctx, pgx.Identifier{table}, cols, pgx.CopyFromRows(rows))
 		if err != nil {
 			return fmt.Errorf("%s: %w", table, err)
@@ -159,7 +169,9 @@ func (s *Store) ImportSchedule(ctx context.Context, raw []byte) (string, error) 
 		return "", e
 	}
 	rows = rows[:0]
+	trips := map[string]map[string]string{}
 	for _, r := range tables["trips.txt"] {
+		trips[r["trip_id"]] = r
 		rows = append(rows, []any{id, r["trip_id"], r["route_id"], r["service_id"]})
 	}
 	if e = copyRows("trips", []string{"version", "id", "route", "service"}, rows); e != nil {
@@ -178,12 +190,17 @@ func (s *Store) ImportSchedule(ctx context.Context, raw []byte) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		rows = append(rows, []any{id, r["trip_id"], r["stop_id"], int32(seq), int32(sec)})
+		trip := trips[r["trip_id"]]
+		sign := r["stop_headsign"]
+		if sign == "" {
+			sign = trip["trip_headsign"]
+		}
+		rows = append(rows, []any{id, r["trip_id"], r["stop_id"], int32(seq), int32(sec), strings.TrimPrefix(sign, trip["route_id"]+" - ")})
 	}
 	if len(rows) == 0 {
 		return "", errors.New("no stop times")
 	}
-	if e = copyRows("stop_times", []string{"version", "trip", "stop", "sequence", "departure"}, rows); e != nil {
+	if e = copyRows("stop_times", []string{"version", "trip", "stop", "sequence", "departure", "headsign"}, rows); e != nil {
 		return "", e
 	}
 	return id, tx.Commit(ctx)

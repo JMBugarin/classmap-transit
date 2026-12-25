@@ -30,7 +30,7 @@ paths:
         - { name: stop, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 128 } }
         - { $ref: "#/components/parameters/Limit" }
       responses:
-        "200": { description: Upcoming departures. Freshness is recomputed per response, including cache hits; scheduled fallback when predictions are missing or not fresh., content: { application/json: { schema: { $ref: "#/components/schemas/Departures" } } } }
+        "200": { description: "Upcoming departures. Freshness is recomputed per response, including cache hits; scheduled fallback when predictions are missing or not fresh.", content: { application/json: { schema: { $ref: "#/components/schemas/Departures" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "503": { $ref: "#/components/responses/Error" }
   /v1/observations:
@@ -201,9 +201,11 @@ components:
         freshness: { $ref: "#/components/schemas/Freshness" }
     Departure:
       type: object
-      required: [trip, stop, time, event_time, kind]
+      required: [trip, route, headsign, stop, time, event_time, kind]
       properties:
         trip: { type: string }
+        route: { type: [string, "null"], description: "METRO route id, which is also the number on the bus. Null when the trip is not in the imported schedule." }
+        headsign: { type: [string, "null"], description: "Where the bus goes from this stop: METRO's sign for the stop, without the route number. Null when unknown." }
         stop: { type: string }
         time: { type: integer, format: int64 }
         event_time: { type: [integer, "null"], format: int64 }

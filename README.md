@@ -21,7 +21,7 @@ HTTP API ──> feed_state(live) ─> observations | scheduled fallback (GTFS s
 - **Publication policy.** Only GTFS-rt 2.0 `FULL_DATASET` snapshots with a header timestamp and unique, non-deleted entity ids are published. Older source times are recorded as `late`. Equal source time with the same hash is `duplicate`, with a different hash it's `conflict`, and future-dated or undecodable captures are `quarantined`. The live pointer never moves backwards.
 - **Freshness.** Each response computes `fresh` (≤90 s), `stale`, or `unavailable` from source time, including on warm cache hits. When predictions are missing or not fresh, the API returns scheduled departures from the newest imported GTFS static version that covers each service date, using the GTFS noon-minus-12h service-day rule (DST-safe, times past 24:00 supported).
 - **Replay.** `transit replay <name> <captures...>` reprocesses captures into the namespace `replay-<name>` with a pinned clock and prints a fingerprint of the published observations. The same inputs give the same fingerprint, and replay refuses the `live` namespace.
-- **Schedule import.** Bulk `COPY` inside one transaction, keyed by the zip's SHA-256, so importing the same file again only marks it as the newest. `ops/schedule.sh` checks METRO's published zip once a day. The real METRO feed (235,038 stop times) imports in about 2.5 s locally.
+- **Schedule import.** Bulk `COPY` inside one transaction, keyed by the zip's SHA-256, so importing the same file again only marks it as the newest. METRO's sign is stored for each stop of a trip, because every campus bus changes it at Science Hill: the same 18 is "UCSC Main Gate via Mission" before it and "Downtown via Mission" from there on. `ops/schedule.sh` checks METRO's published zip once a day. The real METRO feed (235,038 stop times) imports in about 2.5 s locally.
 
 API contract: `api/openapi.yaml`. A test checks that the served routes match the spec.
 
@@ -60,6 +60,8 @@ k6 comparison of uncached, indexed and cached departures over 1M synthetic obser
 - **v3, deployed host, load from the same Availability Zone** ([protocol](bench/PROTOCOL-v3.md), [report](bench/REPORT-v3.md)). With the stop index, every run held 100 requests/s with 0 errors and departures p95 of 1.64–1.65 ms, or 1.46–1.50 ms with the response cache. A TCP connect inside the zone takes about 0.3 ms, so almost all of this is the service itself.
 - **v2, deployed host, load from a separate machine** ([protocol](bench/PROTOCOL-v2.md), [report](bench/REPORT-v2.md)). With the stop index, every run held 100 requests/s with 0 errors and departures p95 of 36.2–36.6 ms. The query plan ran in about 0.3 ms on the host, so nearly all of that is the home-to-us-west-2 network path (v3 measured 1.65 ms from inside the zone). Without the index, 70% of requests hit the 5 s statement timeout.
 - **v1, one laptop, exploratory** ([protocol](bench/PROTOCOL.md), [report](bench/REPORT.md)). With the index, departures p95 was 2.57–2.72 ms over loopback. Without it, the API saturated at 100 requests/s.
+
+These runs predate the route and sign in each departure. On the laptop, looking them up adds about 0.2 ms.
 
 ## Operations
 

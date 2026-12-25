@@ -33,3 +33,8 @@ CREATE TABLE IF NOT EXISTS room_feedback(id bigserial PRIMARY KEY, received_at t
 CREATE INDEX IF NOT EXISTS room_feedback_received ON room_feedback(received_at);
 INSERT INTO schema_versions VALUES(5) ON CONFLICT DO NOTHING;
 INSERT INTO schema_versions VALUES(6) ON CONFLICT DO NOTHING;
+-- NULL in a schedule imported before version 7. The check keeps later starts from locking the table.
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='stop_times'::regclass AND attname='headsign') THEN ALTER TABLE stop_times ADD COLUMN headsign text; END IF; END $$;
+-- METRO publishes a schedule before it takes effect, so each service date uses the newest import that covers it.
+CREATE OR REPLACE FUNCTION schedule_on(day date) RETURNS text LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN (SELECT id FROM schedules s WHERE EXISTS (SELECT 1 FROM calendars WHERE version=s.id AND day BETWEEN start_date AND end_date) OR EXISTS (SELECT 1 FROM calendar_dates WHERE version=s.id AND date=day AND added) ORDER BY imported_at DESC,id LIMIT 1); END $$;
+INSERT INTO schema_versions VALUES(7) ON CONFLICT DO NOTHING;
