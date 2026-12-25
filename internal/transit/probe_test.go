@@ -1,6 +1,7 @@
 package transit
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -21,14 +23,15 @@ func TestProbeReportsEachFailure(t *testing.T) {
 	now := time.Now().Unix()
 	feed := func(age int64) string { return fmt.Sprintf(`{"source_time":%d}`, now-age) }
 	vehicles := func(age int64) string { return `{"status":` + feed(age) + `}` }
-	maintenance := func(age int64, disk int, ends string) string {
-		return fmt.Sprintf(`{"finished_at":%d,"disk_used_percent":%d,"schedule_ends":"%s"}`, now-age, disk, ends)
+	maintenance := func(age int64, disk int, checked int64, ends string) string {
+		return fmt.Sprintf(`{"finished_at":%d,"disk_used_percent":%d,"schedule_checked_at":%d,"schedule_ends":"%s"}`, now-age, disk, now-checked, ends)
 	}
+	const hour, day = 3600, 86400
 	good := map[string]string{
 		"/v1/vehicles":    vehicles(30),
 		"/v1/feed-status": feed(30),
 		"/v1/departures":  `{"departures":[]}`,
-		"/v1/maintenance": maintenance(3600, 40, "2999-01-01"),
+		"/v1/maintenance": maintenance(hour, 40, hour, "2999-01-01"),
 	}
 	type pages map[string]string
 	for name, c := range map[string]struct {
@@ -42,19 +45,28 @@ func TestProbeReportsEachFailure(t *testing.T) {
 		"vehicles stopped":         {pages{"/v1/vehicles": vehicles(1200)}, []string{"Vehicles are 12"}},
 		"vehicles down":            {pages{"/v1/vehicles": ""}, []string{"/v1/vehicles does not answer"}},
 		"outbound network down":    {pages{"/v1/feed-status": feed(1200), "/v1/vehicles": vehicles(1200)}, []string{"Predictions are 12", "Vehicles are 12"}},
+		"API just restarted":       {pages{"/v1/vehicles": `once:{"status":{"source_time":null}}`}, nil},
 		"nothing published yet":    {pages{"/v1/feed-status": `{"source_time":null}`}, []string{"/v1/feed-status does not answer"}},
 		"another page answers":     {pages{"/v1/departures": "<html></html>", "/v1/maintenance": "<html></html>"}, []string{"/v1/departures does not answer", "/v1/maintenance does not answer"}},
-		"maintenance failing":      {pages{"/v1/maintenance": maintenance(30*3600, 40, "2999-01-01")}, []string{"last finished 30 h ago"}},
+		"maintenance failing":      {pages{"/v1/maintenance": maintenance(30*hour, 40, 30*hour, "2999-01-01")}, []string{"last finished 30 h ago"}},
 		"no maintenance file":      {pages{"/v1/maintenance": ""}, []string{"/v1/maintenance does not answer"}},
-		"disk filling":             {pages{"/v1/maintenance": maintenance(3600, 85, "2999-01-01")}, []string{"85% full"}},
-		"no schedule covers today": {pages{"/v1/maintenance": maintenance(3600, 40, "2026-12-16")}, []string{"No imported METRO schedule"}},
+		"disk filling":             {pages{"/v1/maintenance": maintenance(hour, 85, hour, "2999-01-01")}, []string{"85% full"}},
+		"two refreshes failed":     {pages{"/v1/maintenance": maintenance(hour, 40, 2*day+hour, "2999-01-01")}, nil},
+		"every refresh fails":      {pages{"/v1/maintenance": maintenance(hour, 40, 3*day+hour, "2999-01-01")}, []string{"schedule file was last checked 3 days ago"}},
+		"no schedule covers today": {pages{"/v1/maintenance": maintenance(hour, 40, hour, "2026-12-16")}, []string{"No imported METRO schedule"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
+			var tries atomic.Int32
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				b, ok := c.broken[r.URL.Path]
 				if !ok {
 					b = good[r.URL.Path]
+				}
+				if first, once := strings.CutPrefix(b, "once:"); once {
+					if b = first; tries.Add(1) > 1 {
+						b = good[r.URL.Path]
+					}
 				}
 				if b == "" {
 					w.WriteHeader(http.StatusServiceUnavailable)
@@ -81,19 +93,36 @@ func TestProbeReportsEachFailure(t *testing.T) {
 func TestReportKeepsOneIssuePerOutage(t *testing.T) {
 	const gh = `#!/bin/sh
 case "$1 $2" in
-"issue list") printf '%s' "$OPEN" ;;
-"issue view") printf '%s\n' "$LAST" ;;
+"api repos/{owner}/{repo}/issues?labels=outage&state=open&per_page=1") printf '%s' "$OPEN" | jq -r "$4" ;;
+"issue view") printf '%s' "$VIEW" | jq -r "$7" ;;
 *) printf '%s|' "$@" >> "$LOG"; echo >> "$LOG" ;;
 esac
 `
 	const disk, down = "- The disk is 81% full.", "- /v1/feed-status does not answer."
 	const label = "label|create|outage|--force|\n"
-	for name, c := range map[string]struct{ problems, open, last, want string }{
-		"healthy":                   {"", "", "", ""},
-		"recovered":                 {"", "7", down, "issue|close|7|--comment|All checks pass again.|\n"},
-		"new outage":                {down, "", "", label + "issue|create|--title|Transit service check is failing|--label|outage|--assignee|owner|--body|" + down + "|\n"},
-		"same problem, new number":  {disk, "7", "- The disk is 80% full.", ""},
-		"second problem while open": {disk + "\n" + down, "7", disk, "issue|comment|7|--body|" + disk + "\n" + down + "|\n"},
+	const none, open = `[]`, `[{"number":7}]`
+	const bot, person = "github-actions", "someone"
+	// view is the issue as GitHub returns it: its body, then author and text of each comment.
+	view := func(body string, comments ...string) string {
+		type comment struct {
+			Author map[string]string `json:"author"`
+			Body   string            `json:"body"`
+		}
+		list := []comment{}
+		for i := 0; i < len(comments); i += 2 {
+			list = append(list, comment{map[string]string{"login": comments[i]}, comments[i+1]})
+		}
+		b, _ := json.Marshal(map[string]any{"body": body, "comments": list})
+		return string(b)
+	}
+	for name, c := range map[string]struct{ problems, open, view, want string }{
+		"healthy":                   {"", none, "", ""},
+		"recovered":                 {"", open, view(down), "issue|close|7|--comment|All checks pass again.|\n"},
+		"new outage":                {down, none, "", label + "issue|create|--title|Transit service check is failing|--label|outage|--assignee|owner|--body|" + down + "|\n"},
+		"same problem, new number":  {disk, open, view("- The disk is 80% full."), ""},
+		"same after a note":         {disk, open, view(disk, person, "Looking at it."), ""},
+		"same as the last report":   {down, open, view(disk, bot, down, person, "Restarting it."), ""},
+		"second problem while open": {disk + "\n" + down, open, view(disk), "issue|comment|7|--body|" + disk + "\n" + down + "|\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -115,7 +144,7 @@ esac
 				}
 			}
 			cmd := exec.Command(dir+"/ops/report.sh", "http://unused")
-			cmd.Env = append(os.Environ(), "PATH="+dir+"/bin:"+os.Getenv("PATH"), "GITHUB_REPOSITORY_OWNER=owner", "LOG="+dir+"/log", "PROBLEMS="+c.problems, "OPEN="+c.open, "LAST="+c.last)
+			cmd.Env = append(os.Environ(), "PATH="+dir+"/bin:"+os.Getenv("PATH"), "GITHUB_REPOSITORY_OWNER=owner", "LOG="+dir+"/log", "PROBLEMS="+c.problems, "OPEN="+c.open, "VIEW="+c.view)
 			if out, e := cmd.CombinedOutput(); e != nil {
 				t.Fatalf("%v\n%s", e, out)
 			}
@@ -130,11 +159,11 @@ esac
 func TestUptimeReminderOncePerCommit(t *testing.T) {
 	const gh = `#!/bin/sh
 case "$*" in
-"issue list --label uptime-reminder --state all --limit 1 "*) echo "$ISSUES" ;;
+"api repos/{owner}/{repo}/issues?labels=uptime-reminder&state=all&per_page=1") printf '%s' "$ISSUES" ;;
 *) printf '%s|' "$@"; echo ;;
 esac
 `
-	const open = `[{"number":8,"state":"OPEN","body":"Last commit: abc"}]`
+	const open = `[{"number":8,"state":"open","body":"Last commit: abc"}]`
 	const create = "label|create|uptime-reminder|--force|\n" +
 		"issue|create|--title|Transit uptime check stops on 2024-03-01 UTC|--label|uptime-reminder|--assignee|owner|--body|GitHub stops this check on 2024-03-01 UTC, 60 days after the last commit. Any commit to main before then prevents this. Last commit: abc|\n"
 	dir := t.TempDir()
@@ -154,7 +183,9 @@ esac
 		"too early":       {50*86400 - 1, "abc", "[]", ""},
 		"day 50":          {50 * 86400, "abc", "[]", create},
 		"already open":    {51 * 86400, "abc", open, ""},
-		"manually closed": {52 * 86400, "abc", strings.Replace(open, "OPEN", "CLOSED", 1), ""},
+		"manually closed": {52 * 86400, "abc", strings.Replace(open, "open", "closed", 1), ""},
+		"edited":          {52 * 86400, "abc", strings.Replace(open, "abc", `abc\r\nOn holiday until May.`, 1), ""},
+		"emptied":         {51 * 86400, "abc", `[{"number":8,"state":"closed","body":null}]`, create},
 		"new commit":      {0, "def", open, "issue|close|8|\n"},
 	} {
 		t.Run(name, func(t *testing.T) {

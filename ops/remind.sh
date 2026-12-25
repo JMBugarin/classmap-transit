@@ -4,11 +4,11 @@ cd "$(dirname "$0")/.."
 latest=$(git log -1 --format='%H %ct')
 read -r commit timestamp <<< "$latest"
 marker="Last commit: $commit"
-issue=$(gh issue list --label uptime-reminder --state all --limit 1 --json number,state,body |
-  jq -r --arg marker "$marker" '.[] | [.number, .state, (.body | endswith($marker))] | @tsv')
+issue=$(gh api "repos/{owner}/{repo}/issues?labels=uptime-reminder&state=all&per_page=1" |
+  jq -r --arg marker "$marker" '.[] | [.number, .state, (.body // "" | contains($marker))] | @tsv')
 read -r number state same <<< "$issue"
 [ "$same" != true ] || exit 0
-[ "$state" != OPEN ] || gh issue close "$number"
+[ "$state" != open ] || gh issue close "$number"
 
 now=$(date +%s)
 (( now - timestamp >= 50 * 86400 )) || exit 0
