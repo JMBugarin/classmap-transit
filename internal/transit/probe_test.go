@@ -90,6 +90,48 @@ func TestProbeReportsEachFailure(t *testing.T) {
 	}
 }
 
+func TestAlarmCheckNeedsFreshPredictions(t *testing.T) {
+	if _, e := exec.LookPath("python3"); e != nil {
+		t.Skip(e)
+	}
+	template, e := os.ReadFile("../../ops/aws.yaml")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, want := range []string{"Handler: index.handler\n", `{URL: "https://32-188-109-110.sslip.io/v1/feed-status"}`} {
+		if !strings.Contains(string(template), want) {
+			t.Errorf("ops/aws.yaml has no %q", want)
+		}
+	}
+	_, code, _ := strings.Cut(string(template), "ZipFile: |")
+	code, _, _ = strings.Cut(code, "\n  CheckRole:")
+	code = strings.ReplaceAll(code, "\n          ", "\n") + "\nhandler(None, None)\n"
+	feed := func(age int64) string { return fmt.Sprintf(`{"source_time":%d}`, time.Now().Unix()-age) }
+	for name, c := range map[string]struct{ body, want string }{
+		"fresh":                 {feed(30), ""},
+		"short gap at METRO":    {feed(750), ""},
+		"ingestion stopped":     {feed(1200), "The predictions are too old."},
+		"nothing published yet": {`{"source_time":null}`, "TypeError"},
+		"another page answers":  {"<html></html>", "JSONDecodeError"},
+		"database down":         {"", "HTTP Error 503"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if c.body == "" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+				fmt.Fprint(w, c.body)
+			}))
+			defer ts.Close()
+			cmd := exec.Command("python3", "-c", code)
+			cmd.Env = append(os.Environ(), "URL="+ts.URL)
+			if out, e := cmd.CombinedOutput(); (e == nil) != (c.want == "") || !strings.Contains(string(out), c.want) {
+				t.Fatalf("got %s(%v), want %q", out, e, c.want)
+			}
+		})
+	}
+}
+
 func TestReportKeepsOneIssuePerOutage(t *testing.T) {
 	const gh = `#!/bin/sh
 case "$1 $2" in

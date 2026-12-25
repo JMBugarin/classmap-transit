@@ -1,0 +1,116 @@
+Description: classmap-transit - daily volume snapshots, and an email when the public address has no fresh predictions
+Parameters:
+  Email:
+    Type: String
+Resources:
+  Snapshots:
+    Type: AWS::DLM::LifecyclePolicy
+    Properties:
+      Description: classmap-transit daily
+      State: ENABLED
+      ExecutionRoleArn: !GetAtt SnapshotsRole.Arn
+      PolicyDetails:
+        ResourceTypes: [VOLUME]
+        TargetTags:
+          - {Key: backup, Value: daily}
+        Schedules:
+          - Name: daily
+            CreateRule: {Interval: 24, IntervalUnit: HOURS, Times: ["12:00"]}
+            RetainRule: {Count: 7}
+  SnapshotsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: dlm.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSDataLifecycleManagerServiceRole
+  Check:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.14
+      Handler: index.handler
+      Role: !GetAtt CheckRole.Arn
+      Timeout: 30
+      LoggingConfig: {LogGroup: !Ref CheckLog}
+      Environment:
+        Variables: {URL: "https://32-188-109-110.sslip.io/v1/feed-status"}
+      Code:
+        ZipFile: |
+          import json, os, time, urllib.request
+
+          def handler(event, context):
+              with urllib.request.urlopen(os.environ["URL"], timeout=20) as answer:
+                  age = time.time() - json.load(answer)["source_time"]
+              print(f"The newest usable trips file is {age:.0f} s old.")
+              if age > 900:
+                  raise RuntimeError("The predictions are too old.")
+  CheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+  CheckLog:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 90
+  CheckSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      ScheduleExpression: rate(5 minutes)
+      FlexibleTimeWindow: {Mode: "OFF"}
+      Target:
+        Arn: !GetAtt Check.Arn
+        RoleArn: !GetAtt CheckScheduleRole.Arn
+  CheckScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: invoke
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt Check.Arn
+  Alarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: classmap-transit-predictions
+      AlarmDescription: Goes off when no check passes in three five-minute periods and clears when one passes. A check passes when the public address answers and METRO's newest usable trips file is at most 15 minutes old. See docs/operations.md, Outage alarm.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - {Name: FunctionName, Value: !Ref Check}
+      # 0 if any run in the period passed. Lambda runs a failed check twice more.
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 3
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      # No result means that the check itself is broken.
+      TreatMissingData: breaching
+      AlarmActions: [!Ref Topic]
+      OKActions: [!Ref Topic]
+  Topic:
+    Type: AWS::SNS::Topic
+    Properties:
+      Subscription:
+        - {Protocol: email, Endpoint: !Ref Email}
