@@ -39,9 +39,9 @@ Sizing, measured on the host from 2026-11-19 to 2026-12-07 at one poll per 60 s:
 
 ## Schedule refresh
 
-One METRO file holds one season: the autumn 2026 file covers 2026-09-10 to 2026-12-16 and the winter file 2026-12-17 to 2027-02-24. METRO also replaces the file within a season: the autumn one changed until 2026-10-01. `ops/schedule.sh` downloads `https://developer.scmetro.org/gtfs.zip` and compares its SHA-256 with the newest schedule id in PostgreSQL. It imports the file if they differ or the database has no schedule. This also restores a missing schedule after a database restore. For each service date the scheduled fallback uses the newest import that covers it, by calendar range or by an added date, so a file published early does not hide the current schedule. If METRO goes back to an earlier file, importing it again makes it the newest. A failed download is logged and does not stop the rest of the job.
+One METRO file holds one season: the autumn 2026 file covers 2026-09-10 to 2026-12-16 and the winter file 2026-12-17 to 2027-02-24. METRO also replaces the file within a season: the autumn one changed until 2026-10-01. `ops/schedule.sh` downloads `https://developer.scmetro.org/gtfs.zip` and compares its SHA-256 with the newest schedule id in PostgreSQL. It imports the file if they differ or the database has no schedule. This also restores a missing schedule after a database restore. For each service date the scheduled fallback uses the newest import that covers it, by calendar range or by an added date, so a file published early does not hide the current schedule. If METRO goes back to an earlier file, importing it again makes it the newest. A failed refresh is logged and does not stop the rest of the job.
 
-Each import adds about 60 MB, and old versions are kept. A handful a season is fine. If METRO starts changing the file every day, delete old versions; the disk check reports it long before the volume is full.
+Each import adds about 60 MB, and old versions are kept. A handful a season is fine. If METRO starts changing the file every day, delete old versions. The daily backup starts to refuse for lack of space long before the volume is full.
 
 ## Backup and restore
 

@@ -133,15 +133,26 @@ esac
 			t.Fatal(e)
 		}
 	}
+	refresh := func(latest string) (string, error) {
+		cmd := exec.Command(dir + "/ops/schedule.sh")
+		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "SCHEDULE_URL=file://"+dir+"/download", "LATEST="+latest)
+		out, e := cmd.CombinedOutput()
+		return string(out), e
+	}
 	for _, c := range []struct{ latest, want string }{
 		{Hash([]byte("restored")), "imported\n"},
 		{Hash([]byte("published")), ""},
 		{"", "imported\n"},
 	} {
-		cmd := exec.Command(dir + "/ops/schedule.sh")
-		cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "SCHEDULE_URL=file://"+dir+"/download", "LATEST="+c.latest)
-		if out, e := cmd.CombinedOutput(); e != nil || string(out) != c.want {
+		if out, e := refresh(c.latest); e != nil || out != c.want {
 			t.Errorf("latest %q: got %q (%v), want %q", c.latest, out, e, c.want)
 		}
+	}
+	if e := os.Mkdir(dir+"/.deploy/gtfs.new", 0o755); e != nil {
+		t.Fatal(e)
+	}
+	_, _ = refresh("")
+	if out, e := refresh(""); e != nil || out != "imported\n" {
+		t.Errorf("second run after a leftover directory: got %q (%v)", out, e)
 	}
 }
