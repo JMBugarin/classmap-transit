@@ -172,7 +172,8 @@ case "$0 $*" in
 *pg_database_size*) echo 5000000 ;;
 *ON_ERROR_STOP*) exit "$RECORD_EXIT" ;;
 *psql*) echo 2031-02-01 ;;
-*pg_dump*) echo dump; exit "$DUMP_EXIT" ;;
+*pg_dump*" --lock-wait-timeout=1min "*) echo dump; exit "$DUMP_EXIT" ;;
+*pg_dump*) echo "missing one-minute lock timeout" >&2; exit 1 ;;
 */shasum*) echo hash; exit "$HASH_EXIT" ;;
 *prune) echo pruned >> "$LOG" ;;
 esac
