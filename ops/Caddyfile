@@ -15,6 +15,15 @@
 		path /v1/departures /v1/feed-status /v1/vehicles /v1/alerts
 		method GET
 	}
+	@maintenance {
+		path /v1/maintenance
+		method GET
+	}
+	handle @maintenance {
+		root * /srv
+		rewrite * /maintenance.json
+		file_server
+	}
 	handle @activity {
 		request_body {
 			max_size 1KB

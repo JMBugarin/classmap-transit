@@ -1,6 +1,8 @@
 package transit
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,11 +12,62 @@ import (
 	"time"
 )
 
+func TestScheduleEndsAtTheFirstGap(t *testing.T) {
+	s, _ := setup(t)
+	ctx := context.Background()
+	query, e := os.ReadFile("../../ops/schedule-ends.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	type span struct{ from, to int }
+	for name, c := range map[string]struct {
+		calendars []span
+		added     []int
+		want      int
+	}{
+		"one schedule":             {[]span{{-90, 20}}, nil, 20},
+		"next one follows":         {[]span{{-90, 2}, {3, 60}}, nil, 60},
+		"gap before the next one":  {[]span{{-90, 2}, {4, 60}}, nil, 2},
+		"gap filled by added date": {[]span{{-90, 2}, {4, 60}}, []int{3}, 60},
+		"today in the gap":         {[]span{{-90, -5}, {4, 60}}, nil, -1},
+		"nothing imported":         {nil, nil, -1},
+		"no gap within 400 days":   {[]span{{-90, 500}}, nil, 400},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tx, e := s.DB.Begin(ctx)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer tx.Rollback(ctx)
+			// Temporary tables hide the real ones for this transaction.
+			if _, e = tx.Exec(ctx, "CREATE TEMP TABLE calendars(start_date date, end_date date) ON COMMIT DROP; CREATE TEMP TABLE calendar_dates(date date, added boolean) ON COMMIT DROP"); e != nil {
+				t.Fatal(e)
+			}
+			const today = "(now() AT TIME ZONE 'America/Los_Angeles')::date"
+			for _, v := range c.calendars {
+				if _, e = tx.Exec(ctx, "INSERT INTO calendars VALUES("+today+"+$1::int,"+today+"+$2::int)", v.from, v.to); e != nil {
+					t.Fatal(e)
+				}
+			}
+			for _, d := range c.added {
+				if _, e = tx.Exec(ctx, "INSERT INTO calendar_dates VALUES("+today+"+$1::int,true)", d); e != nil {
+					t.Fatal(e)
+				}
+			}
+			var got int
+			if e = tx.QueryRow(ctx, "SELECT ("+strings.TrimRight(strings.TrimSpace(string(query)), ";")+"\n) - "+today).Scan(&got); e != nil || got != c.want {
+				t.Errorf("day %d (%v), want %d", got, e, c.want)
+			}
+		})
+	}
+}
+
 func TestMaintainOnANearlyFullDisk(t *testing.T) {
 	const stub = `#!/bin/sh
 case "$0 $*" in
 */df*) printf 'Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 20000000 1 %s 50%% /\n' "$FREE_KB" ;;
 *pg_database_size*) echo 5000000 ;;
+*psql*) echo 2031-02-01 ;;
 *pg_dump*) echo dump; exit "$DUMP_EXIT" ;;
 */shasum*) echo hash; exit "$HASH_EXIT" ;;
 *prune) echo pruned >> "$LOG" ;;
@@ -22,15 +75,16 @@ esac
 `
 	const newest, expired, partial = "transit-20310107T110000Z.dump", "transit-20310106T110000Z.dump", "transit-20310108T110000Z.dump"
 	for name, c := range map[string]struct {
-		free, dumpExit, hashExit string
-		newFiles                 int
-		backedUp, noPair         bool
+		free, dumpExit, hashExit, refreshExit string
+		newFiles                              int
+		backedUp, noPair                      bool
 	}{
-		"room for a dump":    {"5000000", "0", "0", 2, true, false},
-		"no room for a dump": {"4999999", "0", "0", 0, false, false},
-		"dump fails":         {"5000000", "1", "0", 0, false, false},
-		"checksum fails":     {"5000000", "0", "1", 2, false, false},
-		"no complete dump":   {"4999999", "0", "0", 0, false, true},
+		"room for a dump":    {"5000000", "0", "0", "0", 2, true, false},
+		"no room for a dump": {"4999999", "0", "0", "0", 0, false, false},
+		"dump fails":         {"5000000", "1", "0", "0", 0, false, false},
+		"checksum fails":     {"5000000", "0", "1", "0", 2, false, false},
+		"no complete dump":   {"4999999", "0", "0", "0", 0, false, true},
+		"refresh fails":      {"5000000", "0", "0", "1", 2, true, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -48,7 +102,7 @@ esac
 					t.Fatal(e)
 				}
 			}
-			for _, f := range []string{"lib.sh", "backup.sh", "maintain.sh"} {
+			for _, f := range []string{"lib.sh", "backup.sh", "maintain.sh", "schedule-ends.sql"} {
 				b, e := os.ReadFile("../../ops/" + f)
 				if e != nil {
 					t.Fatal(e)
@@ -58,7 +112,9 @@ esac
 			for _, tool := range []string{"docker", "df", "shasum"} {
 				write("bin/"+tool, stub, 0o755, 0)
 			}
+			write("ops/schedule.sh", "#!/bin/sh\nexit "+c.refreshExit+"\n", 0o755, 0)
 			write(".deploy/current", "tag\n", 0o644, 0)
+			write(".deploy/schedule-checked", "1111\n", 0o644, 0)
 			day := 24 * time.Hour
 			const orphan = "transit-20310109T110000Z.dump.sha256"
 			write("backups/"+orphan, "x", 0o644, 9*day)
@@ -71,6 +127,7 @@ esac
 				}
 				wantOld = []string{newest, newest + ".sha256"}
 			}
+			started := time.Now().Unix()
 			cmd := exec.Command(filepath.Join(dir, "ops/maintain.sh"))
 			cmd.Env = append(os.Environ(), "PATH="+dir+"/bin:"+os.Getenv("PATH"), "LOG="+dir+"/log", "FREE_KB="+c.free, "DUMP_EXIT="+c.dumpExit, "HASH_EXIT="+c.hashExit)
 			out, e := cmd.CombinedOutput()
@@ -99,6 +156,23 @@ esac
 			}
 			if created != c.newFiles || complete != c.backedUp {
 				t.Fatalf("%d new files, want %d; checksum file %v, want %v", created, c.newFiles, complete, c.backedUp)
+			}
+			b, e := os.ReadFile(dir + "/status/maintenance.json")
+			if (e == nil) != c.backedUp {
+				t.Fatalf("status %q %v", b, e)
+			}
+			if e != nil {
+				return
+			}
+			var status struct {
+				Finished int64  `json:"finished_at"`
+				Disk     int    `json:"disk_used_percent"`
+				Checked  int64  `json:"schedule_checked_at"`
+				Ends     string `json:"schedule_ends"`
+			}
+			if e = json.Unmarshal(b, &status); e != nil || status.Finished < started || status.Disk != 50 || status.Ends != "2031-02-01" ||
+				(c.refreshExit == "0" && status.Checked < started) || (c.refreshExit != "0" && status.Checked != 1111) {
+				t.Fatalf("status %q %v", b, e)
 			}
 		})
 	}

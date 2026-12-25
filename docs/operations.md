@@ -33,15 +33,32 @@ docker compose run --rm -e RETAIN=168h api prune
 
 This deletes captures, plus their fetches, jobs, outcomes and observations, when nothing has fetched them within `RETAIN` (default 7 days, minimum 1 h). It keeps every published generation (`feed_state`) and every capture whose job is pending or running. It works in batches of 1,000 captures per transaction.
 
-On the host, `ops/maintain.sh` runs daily from `ops/systemd/transit-maintain.timer` (11:00 UTC). It deletes dumps older than 7 days but keeps the newest dump with a checksum file. If no such pair exists, it deletes nothing. It then takes a backup, prunes with `RETAIN=168h`, and refreshes the schedule. The prune runs even when the backup fails, but the job then exits non-zero. `ops/backup.sh` refuses to start unless the free space is at least the database size plus 1 GB.
+On the host, `ops/maintain.sh` runs daily from `ops/systemd/transit-maintain.timer` (11:00 UTC). It deletes dumps older than 7 days but keeps the newest dump with a checksum file. If no such pair exists, it deletes nothing. It then takes a backup, prunes with `RETAIN=168h`, refreshes the schedule, and writes `status/maintenance.json`. The prune runs even when the backup fails, but the job then exits non-zero and leaves the old status file. `ops/backup.sh` refuses to start unless the free space is at least the database size plus 1 GB.
 
 Sizing, measured on the host from 2026-11-19 to 2026-12-07 at one poll per 60 s: about 1,440 captures a day and 1,800 observations per capture, and 46.7 million observations took 7.5 GB with their indexes. Seven days is therefore about 18 million observations (3 GB), and a daily dump of that is about 400 MB. With nine dumps, PostgreSQL's log, the images and the system, that is a little over half of the 20 GB volume.
 
 ## Schedule refresh
 
-One METRO file holds one season: the autumn 2026 file covers 2026-09-10 to 2026-12-16 and the winter file 2026-12-17 to 2027-02-24. METRO also replaces the file within a season: the autumn one changed until 2026-10-01. `ops/schedule.sh` downloads `https://developer.scmetro.org/gtfs.zip` and compares its SHA-256 with the newest schedule id in PostgreSQL. It imports the file if they differ or the database has no schedule. This also restores a missing schedule after a database restore. For each service date the scheduled fallback uses the newest import that covers it, by calendar range or by an added date, so a file published early does not hide the current schedule. If METRO goes back to an earlier file, importing it again makes it the newest. A failed refresh is logged and does not stop the rest of the job.
+One METRO file holds one season: the autumn 2026 file covers 2026-09-10 to 2026-12-16 and the winter file 2026-12-17 to 2027-02-24. METRO also replaces the file within a season: the autumn one changed until 2026-10-01. `ops/schedule.sh` downloads `https://developer.scmetro.org/gtfs.zip` and compares its SHA-256 with the newest schedule id in PostgreSQL. It imports the file if they differ or the database has no schedule. This also restores a missing schedule after a database restore. For each service date the scheduled fallback uses the newest import that covers it, by calendar range or by an added date, so a file published early does not hide the current schedule. If METRO goes back to an earlier file, importing it again makes it the newest. A failed refresh is logged and does not stop the rest of the job. The outside check reports it after three days without a good one.
 
-Each import adds about 60 MB, and old versions are kept. A handful a season is fine. If METRO starts changing the file every day, delete old versions. The daily backup starts to refuse for lack of space long before the volume is full.
+Each import adds about 60 MB, and old versions are kept. A handful a season is fine. If METRO starts changing the file every day, delete old versions. The daily backup starts to refuse for lack of space long before the volume is full, and the outside check then reports that maintenance has not finished.
+
+## Outside check
+
+`.github/workflows/uptime.yml` runs `ops/probe.sh` against the public address every 15 minutes. It reports a problem when:
+
+- feed status, vehicles or departures do not answer after three tries;
+- predictions or vehicles are more than 15 minutes old by METRO's own timestamp;
+- `maintain.sh` has not finished for 26 hours, or the disk is 80% full;
+- METRO's schedule file was last checked three or more days ago, or no imported schedule covers today.
+
+A METRO failure can open an issue too. From 2026-11-17 to 2026-12-07 its longest gaps in usable predictions were 21 minutes (2026-11-19 08:01 to 08:22 UTC) and 12 minutes. Old predictions with current vehicles mean that METRO's trips feed has stalled or that this service has stopped storing it, so check METRO's trips URL and the API log first. If both are old, METRO's feeds or the host's outbound network are down.
+
+The last two items come from `GET /v1/maintenance`, a small file that `maintain.sh` writes only when it reaches its end. Caddy serves it straight from `status/`, so it answers even when the API is down. Its `schedule_ends` is the last day covered without a gap (`ops/schedule-ends.sql`).
+
+A failure opens one issue labelled `outage` and assigned to the owner, which GitHub sends by email. A different problem while it is open adds a comment, and the next good check closes it. The open and close times of those issues are the outage record: `gh issue list --label outage --state all --limit 1000 --json title,createdAt,closedAt`. GitHub can start scheduled runs late.
+
+GitHub disables scheduled workflows in public repositories after 60 days of inactivity. When the latest commit on `main` is at least 50 days old, `ops/remind.sh` opens one `uptime-reminder` issue for the owner. It gives the stop date in UTC. Any commit to `main` before then prevents the check from stopping. The next scheduled run closes the reminder after a new commit. The reminder runs after outage reporting. If it fails, the run fails.
 
 ## Backup and restore
 
@@ -153,6 +170,7 @@ Fixes:
 - Prune and migrations set `statement_timeout = 0` for their own transaction, as the schedule import already did. `TestPruneOutlastsStatementTimeout` reproduces the failure.
 - `maintain.sh` deletes old dumps before the backup, and prunes even when the backup fails.
 - `backup.sh` refuses to start without room for the dump, and removes its file when `pg_dump` fails. `TestMaintainOnANearlyFullDisk` covers both scripts.
+- Nothing had reported the failing job or the outage. The [outside check](#outside-check) now does.
 
 No stored data was lost. Polls during the outage were, except for 128 captures written while PostgreSQL was briefly up between crashes.
 
@@ -196,6 +214,7 @@ Free text from the public can contain anything. Read it before acting on it, nev
 The API stays on 127.0.0.1. The hosted web map (GitHub Pages) reaches it through the `public` compose profile: Caddy on 80/443 with automatic Let's Encrypt TLS for `PUBLIC_HOST`. Only these requests are forwarded:
 
 - `GET /v1/departures`, `GET /v1/feed-status`, `GET /v1/vehicles` and `GET /v1/alerts`, for live departures, buses and alerts on the web map.
+- `GET /v1/maintenance`, a static file for the [outside check](#outside-check).
 - `POST`, `DELETE` and `OPTIONS /v1/activity`, for opt-in counting and its browser preflight. A preflight succeeds only from `ALLOWED_ORIGIN`.
 - `POST` and `OPTIONS /v1/room-feedback`, for room feedback (bodies up to 2 KB).
 
@@ -205,7 +224,7 @@ Setup:
 
 1. Allocate an Elastic IP and associate it with the instance, so the hostname survives stop/start. While associated it costs the same as the public IPv4 address billed before. Update SSH targets to the new address.
 2. Open tcp/80 and tcp/443 from 0.0.0.0/0 in `sg-09c5a7adc88d61166`. Port 80 is only for the ACME challenge and the redirect.
-3. On the host, set `PUBLIC_HOST=<ip-with-dashes>.sslip.io` and `ALLOWED_ORIGIN=https://jmbugarin.github.io` in `.env`, redeploy the api, then run `TAG=$(cat .deploy/current) docker compose --profile public up -d --no-deps --no-build ingress`. Without `TAG` and `--no-deps`, compose tries to build the `dev` api image on the host, which has no source.
+3. On the host, set `PUBLIC_HOST=<ip-with-dashes>.sslip.io` and `ALLOWED_ORIGIN=https://jmbugarin.github.io` in `.env`, redeploy the api, run `mkdir -p status`, then run `TAG=$(cat .deploy/current) docker compose --profile public up -d --no-deps --no-build ingress`. Without `TAG` and `--no-deps`, compose tries to build the `dev` api image on the host, which has no source.
 
 To close it: `docker compose --profile public stop ingress`, then revoke the 80/443 rules.
 
