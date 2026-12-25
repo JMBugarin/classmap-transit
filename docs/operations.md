@@ -148,7 +148,7 @@ Fixes:
 - `maintain.sh` deletes old dumps before the backup, and prunes even when the backup fails.
 - `backup.sh` refuses to start without room for the dump, and removes its file when `pg_dump` fails. `TestMaintainOnANearlyFullDisk` covers both scripts.
 
-No stored data was lost. Polls during the outage were, except for 130 captures written while PostgreSQL was briefly up between crashes.
+No stored data was lost. Polls during the outage were, except for 128 captures written while PostgreSQL was briefly up between crashes.
 
 ### Cost and budget
 
