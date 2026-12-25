@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestScheduleEndsAtTheFirstGap(t *testing.T) {
@@ -62,11 +64,66 @@ func TestScheduleEndsAtTheFirstGap(t *testing.T) {
 	}
 }
 
+func TestFeedDaysKeepFinishedDays(t *testing.T) {
+	s, _ := setup(t)
+	ctx := context.Background()
+	record, e := os.ReadFile("../../ops/feed-days.sql")
+	if e != nil {
+		t.Fatal(e)
+	}
+	tx, e := s.DB.Begin(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tx.Rollback(ctx)
+	run := func(sql string, args ...any) {
+		t.Helper()
+		if _, e := tx.Exec(ctx, sql, args...); e != nil {
+			t.Fatal(e)
+		}
+	}
+	// Temporary tables hide the real ones for this transaction.
+	run("CREATE TEMP TABLE captures(id bigint, ns text, feed text, source_time bigint) ON COMMIT DROP; CREATE TEMP TABLE outcomes(capture bigint, outcome text, processed_at timestamptz) ON COMMIT DROP")
+	const noon = 12 * 3600
+	for id, c := range []struct {
+		at, source  int // seconds after yesterday began
+		ns, outcome string
+	}{
+		{-30, -40, "live", "published"},
+		{noon, noon - 10, "live", "published"},
+		{noon + 60, noon + 55, "live", "published"},
+		{noon + 120, noon + 115, "live", "late"},
+		{noon + 120, noon + 115, "replay-x", "published"},
+		{86370, 86365, "live", "published"},
+		{86430, 86425, "live", "published"},
+	} {
+		run("INSERT INTO captures VALUES($1,$2,'trips',extract(epoch FROM date_trunc('day',now(),'UTC'))::bigint-86400+$3)", id, c.ns, c.source)
+		run("INSERT INTO outcomes VALUES($1,$2,date_trunc('day',now(),'UTC')+make_interval(secs => $3::int-86400))", id, c.outcome, c.at)
+	}
+	// Days ago, new predictions, seconds with the newest at most 90 s old, seconds at most 15 minutes old.
+	want := [][4]int{{1, 3, 50 + 60 + 85 + 30, 860 + 60 + 895 + 30}, {2, 1, 30, 30}, {3}, {4}, {5}, {6}}
+	for _, step := range []string{"first run", "after the polls are deleted"} {
+		run(string(record))
+		rows, e := tx.Query(ctx, "SELECT (now() AT TIME ZONE 'UTC')::date-day,published,fresh_seconds,within_15_min_seconds FROM feed_days ORDER BY 1")
+		if e != nil {
+			t.Fatal(e)
+		}
+		got, e := pgx.CollectRows(rows, func(r pgx.CollectableRow) (d [4]int, e error) {
+			return d, r.Scan(&d[0], &d[1], &d[2], &d[3])
+		})
+		if e != nil || !slices.Equal(got, want) {
+			t.Fatalf("%s: %v %v, want %v", step, got, e, want)
+		}
+		run("DELETE FROM outcomes; DELETE FROM captures")
+	}
+}
+
 func TestMaintainOnANearlyFullDisk(t *testing.T) {
 	const stub = `#!/bin/sh
 case "$0 $*" in
 */df*) printf 'Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 20000000 1 %s 50%% /\n' "$FREE_KB" ;;
 *pg_database_size*) echo 5000000 ;;
+*ON_ERROR_STOP*) exit "$RECORD_EXIT" ;;
 *psql*) echo 2031-02-01 ;;
 *pg_dump*) echo dump; exit "$DUMP_EXIT" ;;
 */shasum*) echo hash; exit "$HASH_EXIT" ;;
@@ -77,14 +134,15 @@ esac
 	for name, c := range map[string]struct {
 		free, dumpExit, hashExit, refreshExit string
 		newFiles                              int
-		backedUp, noPair                      bool
+		backedUp, noPair, noRecord            bool
 	}{
-		"room for a dump":    {"5000000", "0", "0", "0", 2, true, false},
-		"no room for a dump": {"4999999", "0", "0", "0", 0, false, false},
-		"dump fails":         {"5000000", "1", "0", "0", 0, false, false},
-		"checksum fails":     {"5000000", "0", "1", "0", 2, false, false},
-		"no complete dump":   {"4999999", "0", "0", "0", 0, false, true},
-		"refresh fails":      {"5000000", "0", "0", "1", 2, true, false},
+		"room for a dump":    {"5000000", "0", "0", "0", 2, true, false, false},
+		"no room for a dump": {"4999999", "0", "0", "0", 0, false, false, false},
+		"dump fails":         {"5000000", "1", "0", "0", 0, false, false, false},
+		"checksum fails":     {"5000000", "0", "1", "0", 2, false, false, false},
+		"no complete dump":   {"4999999", "0", "0", "0", 0, false, true, false},
+		"refresh fails":      {"5000000", "0", "0", "1", 2, true, false, false},
+		"daily record fails": {"5000000", "0", "0", "0", 2, true, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -102,7 +160,7 @@ esac
 					t.Fatal(e)
 				}
 			}
-			for _, f := range []string{"lib.sh", "backup.sh", "maintain.sh", "schedule-ends.sql"} {
+			for _, f := range []string{"lib.sh", "backup.sh", "maintain.sh", "schedule-ends.sql", "feed-days.sql"} {
 				b, e := os.ReadFile("../../ops/" + f)
 				if e != nil {
 					t.Fatal(e)
@@ -127,11 +185,15 @@ esac
 				}
 				wantOld = []string{newest, newest + ".sha256"}
 			}
+			finishes, recordExit := c.backedUp && !c.noRecord, "0"
+			if c.noRecord {
+				recordExit = "1"
+			}
 			started := time.Now().Unix()
 			cmd := exec.Command(filepath.Join(dir, "ops/maintain.sh"))
-			cmd.Env = append(os.Environ(), "PATH="+dir+"/bin:"+os.Getenv("PATH"), "LOG="+dir+"/log", "FREE_KB="+c.free, "DUMP_EXIT="+c.dumpExit, "HASH_EXIT="+c.hashExit)
+			cmd.Env = append(os.Environ(), "PATH="+dir+"/bin:"+os.Getenv("PATH"), "LOG="+dir+"/log", "FREE_KB="+c.free, "DUMP_EXIT="+c.dumpExit, "HASH_EXIT="+c.hashExit, "RECORD_EXIT="+recordExit)
 			out, e := cmd.CombinedOutput()
-			if (e == nil) != c.backedUp {
+			if (e == nil) != finishes {
 				t.Fatalf("%v\n%s", e, out)
 			}
 			if log, e := os.ReadFile(dir + "/log"); e != nil || strings.TrimSpace(string(log)) != "pruned" {
@@ -158,7 +220,7 @@ esac
 				t.Fatalf("%d new files, want %d; checksum file %v, want %v", created, c.newFiles, complete, c.backedUp)
 			}
 			b, e := os.ReadFile(dir + "/status/maintenance.json")
-			if (e == nil) != c.backedUp {
+			if (e == nil) != finishes {
 				t.Fatalf("status %q %v", b, e)
 			}
 			if e != nil {
