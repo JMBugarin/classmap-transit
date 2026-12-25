@@ -17,10 +17,12 @@ fi
 ok=1
 ops/backup.sh || ok=
 TAG=$tag dc run --rm --no-deps -e RETAIN="${RETAIN:-168h}" api prune || ok=
-ops/schedule.sh || echo "schedule refresh failed" >&2
+checked=${DEPLOY_STATE:-.deploy}/schedule-checked
+if ops/schedule.sh; then date +%s > "$checked"; else echo "schedule refresh failed" >&2; fi
 [ -n "$ok" ]
 ends=$(dc exec -T db psql -U postgres -d "${DB_NAME:-transit}" -At < ops/schedule-ends.sql)
 disk=$(df -Pk . | awk 'NR==2 {print $5+0}')
+last=$(cat "$checked" 2>/dev/null || true)
 mkdir -p status
-printf '{"finished_at":%s,"disk_used_percent":%s,"schedule_ends":"%s"}\n' "$(date +%s)" "$disk" "$ends" > status/new
+printf '{"finished_at":%s,"disk_used_percent":%s,"schedule_checked_at":%s,"schedule_ends":"%s"}\n' "$(date +%s)" "$disk" "${last:-0}" "$ends" > status/new
 mv status/new status/maintenance.json
