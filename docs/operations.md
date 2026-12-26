@@ -45,7 +45,7 @@ Each import adds about 60 MB, and old versions are kept. A handful a season is f
 
 ## Outage alarm
 
-`ops/aws.yaml` is a CloudFormation stack for us-west-2. It holds this alarm and the [daily volume snapshots](#daily-volume-snapshots). An account admin creates it once, for example in CloudShell, because the deploy user has no IAM, Lambda or Data Lifecycle Manager permissions:
+`ops/aws.yaml` is a CloudFormation stack for us-west-2. It holds this alarm and the [daily volume snapshots](#daily-volume-snapshots). An account admin creates it once, in CloudShell or after `aws login`, because the deploy user has no IAM, Lambda or Data Lifecycle Manager permissions:
 
 ```
 curl -fsSO https://raw.githubusercontent.com/JMBugarin/classmap-transit/main/ops/aws.yaml
@@ -78,7 +78,7 @@ Then test the email. Two must arrive, one for `ALARM` and one for `OK` at the ne
 aws cloudwatch set-alarm-state --region us-west-2 --alarm-name classmap-transit-predictions --state-value ALARM --state-reason test
 ```
 
-On 2026-12-26 the stack had not been created yet.
+The stack was created on 2026-12-26 at 22:03 UTC. The email for the first `ALARM` arrived at 22:04, and the email for `OK` at 22:05.
 
 A Lambda function gets `/v1/feed-status` from the public address every five minutes. It fails unless the service answers and METRO's newest usable trips file is at most 15 minutes old by METRO's own timestamp. A file that this service cannot read does not count. From 15:00 to 05:00 UTC, at least one trip with a prediction due now or later must be that fresh too. `newest_event_time` gives the latest update among those trips, using the file time when a trip has no update time. If no prediction remains, the field is null and the daytime check fails. In those hours METRO's file always has a trip that starts within 90 minutes, and such a trip carries the time of the file. At night there may be no trip, or only a last one, which METRO keeps for up to 30 minutes after its bus goes silent. If no run passes in three five-minute periods in a row, the alarm `classmap-transit-predictions` sends an email, and it sends another when a run passes again. By simulation, that takes:
 
@@ -138,7 +138,7 @@ Data loss window: with a daily backup, up to 24 h of realtime captures can be lo
 
 ### Daily volume snapshots
 
-The root volume has the tag `backup=daily`. The [stack](#outage-alarm) has a Data Lifecycle Manager policy that takes a snapshot of every volume with that tag once a day and keeps seven. It starts between 12:00 and 13:00 UTC, after the 11:00 dump. Until the stack exists, the copies off the volume are two manual snapshots, `snap-0276bf58ff4ba696c` (2026-11-17) and `snap-0ee6c078554c72cb2` (2026-12-24).
+The root volume has the tag `backup=daily`. The [stack](#outage-alarm) has a Data Lifecycle Manager policy that takes a snapshot of every volume with that tag once a day and keeps seven. It starts between 12:00 and 13:00 UTC, after the 11:00 dump. The first one is due on 2026-12-27. Two manual snapshots also exist, `snap-0276bf58ff4ba696c` (2026-11-17) and `snap-0ee6c078554c72cb2` (2026-12-24).
 
 The deploy user can list the snapshots:
 
@@ -256,13 +256,13 @@ Fixes:
 - Prune and migrations set `statement_timeout = 0` for their own transaction, as the schedule import already did. `TestPruneOutlastsStatementTimeout` reproduces the failure.
 - `maintain.sh` deletes old dumps before the backup, and prunes even when the backup fails.
 - `backup.sh` refuses to start without room for the dump, and removes its file when `pg_dump` fails. `TestMaintainOnANearlyFullDisk` covers both scripts.
-- Nothing had reported the failing job or the outage. The [outside check](#outside-check) now does, within hours. The [outage alarm](#outage-alarm) reports an outage within minutes, once its stack exists.
+- Nothing had reported the failing job or the outage. The [outside check](#outside-check) now does, within hours. Since 2026-12-26 the [outage alarm](#outage-alarm) also reports an outage, within minutes.
 
 No stored data was lost. The polls during the outage were, except for 13 that PostgreSQL stored when it came up for a few seconds after midnight UTC.
 
 ### Cost and budget
 
-The running cost is about $18.30/month: t4g.small $12.10, public IPv4 $3.60, gp3 20 GB $1.60, and about $1.00 for the snapshot of 2026-12-24, which holds the full 20 GB. Seven daily snapshots would add at most $3.40, at the 10 GB a day or less that the host wrote before the outage. The outage alarm would add less than $0.20. The deploy user can't read AWS Budgets or Cost Explorer, so this repo hasn't verified the $25/month budget alert. Check it in the console.
+The running cost is about $18.30/month: t4g.small $12.10, public IPv4 $3.60, gp3 20 GB $1.60, and about $1.00 for the snapshot of 2026-12-24, which holds the full 20 GB. Seven daily snapshots add at most $3.40, at the 10 GB a day or less that the host wrote before the outage. The outage alarm adds less than $0.20. The deploy user can't read AWS Budgets or Cost Explorer, so this repo hasn't verified the $25/month budget alert. Check it in the console.
 
 ## Opt-in weekly activity (O02)
 
