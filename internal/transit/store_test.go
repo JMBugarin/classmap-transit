@@ -337,10 +337,16 @@ func TestFeedStatusHasTheNewestTrip(t *testing.T) {
 			StopTimeUpdate: []*gtfs.TripUpdate_StopTimeUpdate{{StopId: proto.String("a"), Departure: &gtfs.TripUpdate_StopTimeEvent{Time: proto.Int64(now.Unix() + 300)}}}}}
 	}
 	ago := func(seconds int64) *uint64 { return proto.Uint64(uint64(now.Unix() - seconds)) }
+	passed := trip("passed", ago(1))
+	passed.TripUpdate.StopTimeUpdate[0].Departure.Time = proto.Int64(now.Unix() - 1)
+	due := trip("due", ago(1000))
+	due.TripUpdate.StopTimeUpdate[0].Departure.Time = proto.Int64(now.Unix())
 	for name, c := range map[string]struct {
 		trips []*gtfs.FeedEntity
 		want  string
 	}{
+		"only passed predictions":     {[]*gtfs.FeedEntity{passed}, "null"},
+		"one prediction due now":      {[]*gtfs.FeedEntity{passed, due}, fmt.Sprint(now.Unix() - 1000)},
 		"every trip is old":           {[]*gtfs.FeedEntity{trip("one", ago(1200)), trip("two", ago(1000))}, fmt.Sprint(now.Unix() - 1000)},
 		"a trip without its own time": {[]*gtfs.FeedEntity{trip("one", ago(1200)), trip("two", nil)}, fmt.Sprint(now.Unix())},
 		"no trips":                    {nil, "null"},
