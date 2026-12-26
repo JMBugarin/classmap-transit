@@ -38,12 +38,22 @@ func TestProbeReportsEachFailure(t *testing.T) {
 		"/v1/maintenance": maintenance(hour, 40, hour, "2999-01-01"),
 	}
 	type pages map[string]string
+	marker := filepath.Join(t.TempDir(), "ran")
+	invalidFeed := []string{"/v1/feed-status does not answer"}
+	invalidMaintenance := []string{"/v1/maintenance does not answer"}
 	silent := []string{"no trip in it was updated"}
 	for name, c := range map[string]struct {
 		broken pages
 		want   []string
 	}{
 		"healthy":                  {nil, nil},
+		"trip time as string":      {pages{"/v1/feed-status": fmt.Sprintf(`{"source_time":%d,"newest_event_time":"%d"}`, now, now)}, invalidFeed},
+		"command in trip time":     {pages{"/v1/feed-status": fmt.Sprintf(`{"source_time":%d,"newest_event_time":"BASH_VERSINFO[$(touch${IFS}$MARKER)0]"}`, now)}, invalidFeed},
+		"fractional file time":     {pages{"/v1/feed-status": fmt.Sprintf(`{"source_time":%d.5,"newest_event_time":%d}`, now, now)}, invalidFeed},
+		"huge vehicle time":        {pages{"/v1/vehicles": `{"status":{"source_time":18446744073709551615}}`}, []string{"/v1/vehicles does not answer"}},
+		"negative disk use":        {pages{"/v1/maintenance": maintenance(hour, -1, hour, "2999-01-01")}, invalidMaintenance},
+		"negative finish time":     {pages{"/v1/maintenance": maintenance(now+1, 40, hour, "2999-01-01")}, invalidMaintenance},
+		"negative check time":      {pages{"/v1/maintenance": maintenance(hour, 40, now+1, "2999-01-01")}, invalidMaintenance},
 		"short gap at METRO":       {pages{"/v1/feed-status": feed(750), "/v1/vehicles": vehicles(750)}, nil},
 		"database down":            {pages{"/v1/feed-status": "", "/v1/departures": ""}, []string{"/v1/feed-status does not answer", "/v1/departures does not answer"}},
 		"ingestion stopped":        {pages{"/v1/feed-status": feed(1200)}, []string{"Predictions are 12"}},
@@ -91,8 +101,13 @@ func TestProbeReportsEachFailure(t *testing.T) {
 			}))
 			defer ts.Close()
 			cmd := exec.Command("bash", "../../ops/probe.sh", ts.URL)
-			cmd.Env = append(os.Environ(), "RETRY_DELAY=0", "HOUR="+hour)
+			cmd.Env = append(os.Environ(), "RETRY_DELAY=0", "HOUR="+hour, "MARKER="+marker)
 			b, e := cmd.Output()
+			if name == "command in trip time" {
+				if _, err := os.Stat(marker); !os.IsNotExist(err) {
+					t.Fatalf("probe ran a command or marker check failed: %v", err)
+				}
+			}
 			out := string(b)
 			if (e == nil) != (len(c.want) == 0) || strings.Count(out, "\n") != len(c.want) {
 				t.Fatalf("got %q (%v), want %q", out, e, c.want)
