@@ -262,7 +262,9 @@ No stored data was lost. The polls during the outage were, except for 13 that Po
 
 ### Cost and budget
 
-The running cost is about $18.30/month: t4g.small $12.10, public IPv4 $3.60, gp3 20 GB $1.60, and about $1.00 for the snapshot of 2026-12-24, which holds the full 20 GB. Seven daily snapshots add at most $3.40, at the 10 GB a day or less that the host wrote before the outage. The outage alarm adds less than $0.20. The deploy user can't read AWS Budgets or Cost Explorer, so this repo hasn't verified the $25/month budget alert. Check it in the console.
+The running cost is about $18.30/month: t4g.small $12.10, public IPv4 $3.60, gp3 20 GB $1.60, and about $1.00 for the snapshot of 2026-12-24, which holds the full 20 GB. Seven daily snapshots add at most $3.40, at the 10 GB a day or less that the host wrote before the outage. The outage alarm adds less than $0.20. A $25/month budget sends an alert at 85% and 100% of the actual cost, and when the forecast reaches 100%. An account admin checked it on 2026-12-26, because the deploy user can't read AWS Budgets.
+
+The account is on AWS's Free plan, which ends on 2027-05-17, or earlier if its credits run out. AWS then [closes the account](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/free-tier-plans.html). That stops this service, and AWS deletes the data after 90 days. Upgrade to the Paid plan before that date to keep the service.
 
 ## Opt-in weekly activity (O02)
 
