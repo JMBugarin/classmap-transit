@@ -199,6 +199,29 @@ func TestMostlyUnreadableFileIsNotPublished(t *testing.T) {
 		}
 	}
 }
+
+// METRO lists the trips that it cancels. They are no predictions, and their stops need no times.
+func TestCanceledTripsAreLeftOut(t *testing.T) {
+	s, ns := setup(t)
+	now := s.Now().Unix()
+	trip := func(id string, state gtfs.TripDescriptor_ScheduleRelationship, times ...*int64) *gtfs.FeedEntity {
+		u := &gtfs.TripUpdate{Trip: &gtfs.TripDescriptor{TripId: proto.String(id), ScheduleRelationship: state.Enum()}}
+		for _, at := range times {
+			u.StopTimeUpdate = append(u.StopTimeUpdate, &gtfs.TripUpdate_StopTimeUpdate{StopId: proto.String("a"), Departure: &gtfs.TripUpdate_StopTimeEvent{Time: at}})
+		}
+		return &gtfs.FeedEntity{Id: proto.String(id), TripUpdate: u}
+	}
+	at := proto.Int64(now + 300)
+	id := processTripUpdates(t, s, ns,
+		trip("runs", gtfs.TripDescriptor_SCHEDULED, at),
+		trip("canceled", gtfs.TripDescriptor_CANCELED),
+		trip("canceled with times", gtfs.TripDescriptor_CANCELED, at, at),
+		trip("canceled without times", gtfs.TripDescriptor_CANCELED, nil, nil, nil, nil))
+	var outcome, trips string
+	if e := s.DB.QueryRow(context.Background(), "SELECT outcome,(SELECT string_agg(trip,',') FROM observations WHERE generation=$1) FROM outcomes WHERE capture=$1", id).Scan(&outcome, &trips); e != nil || outcome != "published" || trips != "runs" {
+		t.Fatal(outcome, trips, e)
+	}
+}
 func TestReplayDeterministicAndIsolated(t *testing.T) {
 	s, ns := setup(t)
 	now := uint64(s.Now().Unix())

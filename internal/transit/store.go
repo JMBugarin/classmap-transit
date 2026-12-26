@@ -119,7 +119,10 @@ func Decode(raw []byte) (*gtfs.FeedMessage, error) {
 }
 
 // stopTime returns the predicted time of a stop, or nil, and whether the stop should have one.
-func stopTime(st *gtfs.TripUpdate_StopTimeUpdate) (at *int64, expected bool) {
+func stopTime(u *gtfs.TripUpdate, st *gtfs.TripUpdate_StopTimeUpdate) (at *int64, expected bool) {
+	if u.GetTrip().GetScheduleRelationship() == gtfs.TripDescriptor_CANCELED {
+		return nil, false
+	}
 	if rel := st.GetScheduleRelationship(); rel == gtfs.TripUpdate_StopTimeUpdate_SKIPPED || rel == gtfs.TripUpdate_StopTimeUpdate_NO_DATA {
 		return nil, false
 	}
@@ -137,8 +140,9 @@ func stopTime(st *gtfs.TripUpdate_StopTimeUpdate) (at *int64, expected bool) {
 func readable(m *gtfs.FeedMessage) bool {
 	n := 0
 	for _, en := range m.Entity {
-		for _, st := range en.GetTripUpdate().GetStopTimeUpdate() {
-			if at, expected := stopTime(st); at != nil {
+		u := en.GetTripUpdate()
+		for _, st := range u.GetStopTimeUpdate() {
+			if at, expected := stopTime(u, st); at != nil {
 				n++
 			} else if expected {
 				n--
@@ -196,7 +200,7 @@ func (s *Store) Process(ctx context.Context, j Job) error {
 				}
 				seen := map[uint32]bool{}
 				for i, st := range u.StopTimeUpdate {
-					at, _ := stopTime(st)
+					at, _ := stopTime(u, st)
 					if at == nil {
 						continue
 					}
