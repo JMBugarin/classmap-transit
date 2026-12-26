@@ -80,13 +80,13 @@ aws cloudwatch set-alarm-state --region us-west-2 --alarm-name classmap-transit-
 
 On 2026-12-26 the stack had not been created yet.
 
-A Lambda function gets `/v1/feed-status` from the public address every five minutes. It fails unless the service answers and METRO's newest usable trips file is at most 15 minutes old by METRO's own timestamp. A file that this service cannot read does not count. If no run passes in three five-minute periods in a row, the alarm `classmap-transit-predictions` sends an email, and it sends another when a run passes again. By simulation, that takes:
+A Lambda function gets `/v1/feed-status` from the public address every five minutes. It fails unless the service answers and METRO's newest usable trips file is at most 15 minutes old by METRO's own timestamp. A file that this service cannot read does not count. From 15:00 to 05:00 UTC the newest trip in the file must be that fresh too, because riders see stale predictions when a current file holds only old trips. In those hours METRO's file always has a trip that starts within 90 minutes, and such a trip carries the time of the file. At night there may be no trip, or only a last one, which METRO keeps for up to 30 minutes after its bus goes silent. If no run passes in three five-minute periods in a row, the alarm `classmap-transit-predictions` sends an email, and it sends another when a run passes again. By simulation, that takes:
 
 - 10 to 17 minutes after the service stops answering;
-- 25 to 32 minutes after the last usable file, if only the predictions stop;
+- 25 to 32 minutes after the last usable file, or by day the last update of any trip, if only the predictions stop;
 - about 26 minutes after the function's last run, if the function itself stops. CloudWatch then looks back over five periods.
 
-METRO's longest gap so far, 21 minutes, is too short to set it off. One good run in three periods keeps the alarm quiet, so it does not report a service that goes up and down. It runs in the same region as the host and cannot report the loss of the whole region.
+METRO's longest gap so far, 21 minutes, is too short to set it off. One good run in three periods keeps the alarm quiet, so it does not report a service that goes up and down. It runs in the same region as the host and cannot report the loss of the whole region. It also stays quiet when METRO loses only the positions of its buses: trips that have not started keep the time of the file.
 
 When the alarm goes off, run `ops/probe.sh https://32-188-109-110.sslip.io` to see what fails. If only the predictions are old, see [Outside check](#outside-check). If feed status does not answer, check `df -h` and the logs of the `db` and `api` containers on the host, and compare with the [full disk of December 2026](#incident-disk-full-2026-12-07-to-2026-12-24).
 
@@ -102,7 +102,7 @@ aws cloudwatch describe-alarm-history --region us-west-2 --alarm-name classmap-t
 `.github/workflows/uptime.yml` runs `ops/probe.sh` against the public address. It covers more than the alarm but runs far less often. It asks for a run every 15 minutes, but GitHub starts only a few of them. On 2026-12-25, 85 of 100 public repositories with an uptime check like this one had got four or five runs in 24 hours. The check reports a problem when:
 
 - feed status, vehicles or departures do not answer after three tries;
-- predictions or vehicles are more than 15 minutes old by METRO's own timestamp;
+- predictions or vehicles are more than 15 minutes old by METRO's own timestamp, or every trip in a current file is that old between 15:00 and 05:00 UTC;
 - `maintain.sh` has not finished for 26 hours, or the disk is 80% full;
 - METRO's schedule file was last checked three or more days ago, or no imported schedule covers today.
 

@@ -326,6 +326,36 @@ func TestWarmCacheFreshness(t *testing.T) {
 		t.Fatal("warm cache disguised age")
 	}
 }
+
+// METRO can send a fresh file in which every trip is old. Riders then see stale predictions, and the alarm must see it too.
+func TestFeedStatusHasTheNewestTrip(t *testing.T) {
+	s, ns := setup(t)
+	now := time.Now()
+	s.Now = func() time.Time { return now }
+	trip := func(id string, updated *uint64) *gtfs.FeedEntity {
+		return &gtfs.FeedEntity{Id: proto.String(id), TripUpdate: &gtfs.TripUpdate{Trip: &gtfs.TripDescriptor{TripId: proto.String(id)}, Timestamp: updated,
+			StopTimeUpdate: []*gtfs.TripUpdate_StopTimeUpdate{{StopId: proto.String("a"), Departure: &gtfs.TripUpdate_StopTimeEvent{Time: proto.Int64(now.Unix() + 300)}}}}}
+	}
+	ago := func(seconds int64) *uint64 { return proto.Uint64(uint64(now.Unix() - seconds)) }
+	for name, c := range map[string]struct {
+		trips []*gtfs.FeedEntity
+		want  string
+	}{
+		"every trip is old":           {[]*gtfs.FeedEntity{trip("one", ago(1200)), trip("two", ago(1000))}, fmt.Sprint(now.Unix() - 1000)},
+		"a trip without its own time": {[]*gtfs.FeedEntity{trip("one", ago(1200)), trip("two", nil)}, fmt.Sprint(now.Unix())},
+		"no trips":                    {nil, "null"},
+	} {
+		id := processTripUpdates(t, s, ns+name, c.trips...)
+		if _, e := s.DB.Exec(context.Background(), "INSERT INTO feed_state(ns,feed,generation,source_time,hash) VALUES('live','trips',$1,$2,'test') ON CONFLICT(ns,feed) DO UPDATE SET generation=$1,source_time=$2", id, now.Unix()); e != nil {
+			t.Fatal(e)
+		}
+		w := httptest.NewRecorder()
+		(&API{Store: s}).ServeHTTP(w, httptest.NewRequest("GET", "/v1/feed-status", nil))
+		if body := w.Body.String(); w.Code != 200 || !strings.Contains(body, fmt.Sprintf(`"generation":%d,"source_time":%d,`, id, now.Unix())) || !strings.Contains(body, `"freshness":"fresh","newest_event_time":`+c.want+"}") {
+			t.Errorf("%s: %s", name, body)
+		}
+	}
+}
 func FuzzDecode(f *testing.F) {
 	f.Add(capture(1000, "a"))
 	f.Add([]byte{1, 2})

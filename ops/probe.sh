@@ -17,8 +17,15 @@ since() { echo $(($(date +%s) - $1)); }
 
 # source_time is METRO's own timestamp, so both a stopped poller and a stopped METRO feed show here.
 # METRO's two longest gaps in the first 20 days were 21 and 12 minutes.
-if t=$(get /v1/feed-status '.source_time | numbers'); then
-  [ "$(since "$t")" -le 900 ] || bad "Predictions are $(since "$t") s old."
+if t=$(get /v1/feed-status 'select(.source_time | numbers) | "\(.source_time) \(.newest_event_time // 0)"'); then
+  read -r file trip <<< "$t"
+  hour=${HOUR:-$(date -u +%H)}
+  if [ "$(since "$file")" -gt 900 ]; then
+    bad "Predictions are $(since "$file") s old."
+  # By day METRO's file always has trips. At night it has none, or a last one that has been silent for up to 30 minutes.
+  elif [[ $hour < 05 || $hour > 14 ]] && [ "$(since "$trip")" -gt 900 ]; then
+    bad "METRO's file is current, but no trip in it was updated in the last 15 minutes."
+  fi
 else
   bad "/v1/feed-status does not answer."
 fi

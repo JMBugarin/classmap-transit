@@ -21,7 +21,7 @@ paths:
     get:
       operationId: feedStatus
       responses:
-        "200": { description: Published generation and freshness, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
+        "200": { description: Published generation and freshness, content: { application/json: { schema: { $ref: "#/components/schemas/FeedStatus" } } } }
         "503": { $ref: "#/components/responses/Error" }
   /v1/departures:
     get:
@@ -199,6 +199,13 @@ components:
         fetched_at: { type: [string, "null"], format: date-time }
         processed_at: { type: [string, "null"], format: date-time }
         freshness: { $ref: "#/components/schemas/Freshness" }
+    FeedStatus:
+      allOf:
+        - { $ref: "#/components/schemas/Status" }
+        - type: object
+          required: [newest_event_time]
+          properties:
+            newest_event_time: { type: [integer, "null"], format: int64, description: "When METRO last updated any trip in this file. Null when the file has no predictions. It can be old while source_time is current." }
     Departure:
       type: object
       required: [trip, route, headsign, stop, time, event_time, kind]
