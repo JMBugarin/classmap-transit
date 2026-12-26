@@ -142,6 +142,63 @@ func TestQuarantine(t *testing.T) {
 		}
 	}
 }
+
+// A file that this service cannot read must not look like fresh predictions.
+func TestMostlyUnreadableFileIsNotPublished(t *testing.T) {
+	s, ns := setup(t)
+	ctx := context.Background()
+	raw, e := os.ReadFile("../../fixtures/metro-trips.pb")
+	if e != nil {
+		t.Fatal(e)
+	}
+	start := s.Now().Unix()
+	for i, c := range []struct {
+		name string
+		lose func(i int, st *gtfs.TripUpdate_StopTimeUpdate)
+		want string
+	}{
+		{"as METRO sends it", func(int, *gtfs.TripUpdate_StopTimeUpdate) {}, "published"},
+		{"delays instead of times", func(_ int, st *gtfs.TripUpdate_StopTimeUpdate) {
+			st.Arrival, st.Departure = &gtfs.TripUpdate_StopTimeEvent{Delay: proto.Int32(30)}, nil
+		}, "quarantined"},
+		{"more than half without a stop", func(i int, st *gtfs.TripUpdate_StopTimeUpdate) {
+			if i < 1014 {
+				st.StopId = nil
+			}
+		}, "quarantined"},
+		{"half without a time", func(i int, st *gtfs.TripUpdate_StopTimeUpdate) {
+			if i < 1013 {
+				st.Arrival, st.Departure = nil, nil
+			}
+		}, "published"},
+		{"all stops skipped", func(_ int, st *gtfs.TripUpdate_StopTimeUpdate) {
+			st.Arrival, st.Departure, st.ScheduleRelationship = nil, nil, gtfs.TripUpdate_StopTimeUpdate_SKIPPED.Enum()
+		}, "published"},
+	} {
+		m, e := Decode(raw)
+		if e != nil {
+			t.Fatal(e)
+		}
+		m.Header.Timestamp = proto.Uint64(uint64(start - 60 + int64(i)))
+		n := 0
+		for _, en := range m.Entity {
+			for _, st := range en.GetTripUpdate().GetStopTimeUpdate() {
+				c.lose(n, st)
+				n++
+			}
+		}
+		b, e := proto.Marshal(m)
+		if e != nil || n != 2026 {
+			t.Fatal(n, e)
+		}
+		id := process(t, s, ns, b)
+		var outcome string
+		var live bool
+		if e = s.DB.QueryRow(ctx, "SELECT outcome,(SELECT generation=$1 FROM feed_state WHERE ns=$2) FROM outcomes WHERE capture=$1", id, ns).Scan(&outcome, &live); e != nil || outcome != c.want || live != (c.want == "published") {
+			t.Errorf("%s: %s, live %v (%v), want %s", c.name, outcome, live, e, c.want)
+		}
+	}
+}
 func TestReplayDeterministicAndIsolated(t *testing.T) {
 	s, ns := setup(t)
 	now := uint64(s.Now().Unix())
