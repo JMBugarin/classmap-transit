@@ -8,7 +8,9 @@ bad() { echo "- $*"; problems=1; }
 get() {
   local try value
   for try in 1 2 3; do
-    value=$(curl -fs --connect-timeout 5 --max-time 15 "$base$1" | jq -er "$2") && echo "$value" && return
+    value=$(curl -fs --connect-timeout 5 --max-time 15 "$base$1" | jq -esr '
+      def whole: numbers | tostring | select(test("^[0-9]{1,10}$"));
+      select(length == 1) | .[0] | '"$2") && echo "$value" && return
     [ "$try" = 3 ] || sleep "${RETRY_DELAY:-20}"
   done
   return 1
@@ -17,19 +19,26 @@ since() { echo $(($(date +%s) - $1)); }
 
 # source_time is METRO's own timestamp, so both a stopped poller and a stopped METRO feed show here.
 # METRO's two longest gaps in the first 20 days were 21 and 12 minutes.
-if t=$(get /v1/feed-status '.source_time | numbers'); then
-  [ "$(since "$t")" -le 900 ] || bad "Predictions are $(since "$t") s old."
+if t=$(get /v1/feed-status '"\(.source_time | whole) \(if has("newest_event_time") and .newest_event_time == null then 0 else .newest_event_time | whole end)"'); then
+  read -r file trip <<< "$t"
+  hour=${HOUR:-$(date -u +%H)}
+  if [ "$(since "$file")" -gt 900 ]; then
+    bad "Predictions are $(since "$file") s old."
+  # By day METRO's file always has trips. At night it has none, or a last one that has been silent for up to 30 minutes.
+  elif [[ $hour < 05 || $hour > 14 ]] && [ "$(since "$trip")" -gt 900 ]; then
+    bad "METRO's file is current, but no trip in it was updated in the last 15 minutes."
+  fi
 else
   bad "/v1/feed-status does not answer."
 fi
-if t=$(get /v1/vehicles '.status.source_time | numbers'); then
+if t=$(get /v1/vehicles '.status.source_time | whole'); then
   [ "$(since "$t")" -le 900 ] || bad "Vehicles are $(since "$t") s old."
 else
   bad "/v1/vehicles does not answer."
 fi
 get '/v1/departures?stop=1601&limit=1' '.departures | arrays' > /dev/null || bad "/v1/departures does not answer."
 
-if m=$(get /v1/maintenance '"\(.finished_at | numbers) \(.disk_used_percent | numbers) \(.schedule_checked_at | numbers) \(.schedule_ends | strings)"'); then
+if m=$(get /v1/maintenance '"\(.finished_at | whole) \(.disk_used_percent | whole) \(.schedule_checked_at | whole) \(.schedule_ends | strings)"'); then
   read -r finished disk checked ends <<< "$m"
   hours=$(($(since "$finished") / 3600))
   [ "$hours" -lt 26 ] || bad "Daily maintenance last finished $hours h ago."

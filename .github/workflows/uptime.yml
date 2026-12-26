@@ -1,6 +1,7 @@
 name: uptime
 on:
   schedule:
+    # GitHub runs this only a few times a day. ops/aws.yaml has the fast alarm.
     - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 permissions:
@@ -16,7 +17,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      # One issue per outage: opening it emails the owner, and its open and close times are the record.
+      # One issue per outage. Opening it emails the owner.
       - run: ops/report.sh https://32-188-109-110.sslip.io
       - run: ops/remind.sh
         if: ${{ !cancelled() && github.event_name == 'schedule' }}

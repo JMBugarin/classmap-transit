@@ -21,7 +21,11 @@ func TestProbeReportsEachFailure(t *testing.T) {
 		}
 	}
 	now := time.Now().Unix()
-	feed := func(age int64) string { return fmt.Sprintf(`{"source_time":%d}`, now-age) }
+	trips := func(file, trip int64) string {
+		return fmt.Sprintf(`{"source_time":%d,"newest_event_time":%d}`, now-file, now-trip)
+	}
+	feed := func(age int64) string { return trips(age, age) }
+	empty := fmt.Sprintf(`{"source_time":%d,"newest_event_time":null}`, now-30)
 	vehicles := func(age int64) string { return `{"status":` + feed(age) + `}` }
 	maintenance := func(age int64, disk int, checked int64, ends string) string {
 		return fmt.Sprintf(`{"finished_at":%d,"disk_used_percent":%d,"schedule_checked_at":%d,"schedule_ends":"%s"}`, now-age, disk, now-checked, ends)
@@ -34,11 +38,22 @@ func TestProbeReportsEachFailure(t *testing.T) {
 		"/v1/maintenance": maintenance(hour, 40, hour, "2999-01-01"),
 	}
 	type pages map[string]string
+	marker := filepath.Join(t.TempDir(), "ran")
+	invalidFeed := []string{"/v1/feed-status does not answer"}
+	invalidMaintenance := []string{"/v1/maintenance does not answer"}
+	silent := []string{"no trip in it was updated"}
 	for name, c := range map[string]struct {
 		broken pages
 		want   []string
 	}{
 		"healthy":                  {nil, nil},
+		"trip time as string":      {pages{"/v1/feed-status": fmt.Sprintf(`{"source_time":%d,"newest_event_time":"%d"}`, now, now)}, invalidFeed},
+		"command in trip time":     {pages{"/v1/feed-status": fmt.Sprintf(`{"source_time":%d,"newest_event_time":"BASH_VERSINFO[$(touch${IFS}$MARKER)0]"}`, now)}, invalidFeed},
+		"fractional file time":     {pages{"/v1/feed-status": fmt.Sprintf(`{"source_time":%d.5,"newest_event_time":%d}`, now, now)}, invalidFeed},
+		"huge vehicle time":        {pages{"/v1/vehicles": `{"status":{"source_time":18446744073709551615}}`}, []string{"/v1/vehicles does not answer"}},
+		"negative disk use":        {pages{"/v1/maintenance": maintenance(hour, -1, hour, "2999-01-01")}, invalidMaintenance},
+		"negative finish time":     {pages{"/v1/maintenance": maintenance(now+1, 40, hour, "2999-01-01")}, invalidMaintenance},
+		"negative check time":      {pages{"/v1/maintenance": maintenance(hour, 40, now+1, "2999-01-01")}, invalidMaintenance},
 		"short gap at METRO":       {pages{"/v1/feed-status": feed(750), "/v1/vehicles": vehicles(750)}, nil},
 		"database down":            {pages{"/v1/feed-status": "", "/v1/departures": ""}, []string{"/v1/feed-status does not answer", "/v1/departures does not answer"}},
 		"ingestion stopped":        {pages{"/v1/feed-status": feed(1200)}, []string{"Predictions are 12"}},
@@ -54,7 +69,18 @@ func TestProbeReportsEachFailure(t *testing.T) {
 		"two refreshes failed":     {pages{"/v1/maintenance": maintenance(hour, 40, 2*day+hour, "2999-01-01")}, nil},
 		"every refresh fails":      {pages{"/v1/maintenance": maintenance(hour, 40, 3*day+hour, "2999-01-01")}, []string{"schedule file was last checked 3 days ago"}},
 		"no schedule covers today": {pages{"/v1/maintenance": maintenance(hour, 40, hour, "2026-12-16")}, []string{"No imported METRO schedule"}},
+		"old trips, morning":       {pages{"/v1/feed-status": trips(30, 1200), "hour": "15"}, silent},
+		"old trips, evening":       {pages{"/v1/feed-status": trips(30, 1200), "hour": "04"}, silent},
+		"file without trips":       {pages{"/v1/feed-status": empty}, silent},
+		"silent last bus":          {pages{"/v1/feed-status": trips(30, 1200), "hour": "05"}, nil},
+		"silent first bus":         {pages{"/v1/feed-status": trips(30, 1200), "hour": "14"}, nil},
+		"no trips at night":        {pages{"/v1/feed-status": empty, "hour": "08"}, nil},
+		"stopped at night":         {pages{"/v1/feed-status": feed(1200), "hour": "08"}, []string{"Predictions are 12"}},
 	} {
+		hour := c.broken["hour"]
+		if hour == "" {
+			hour = "20"
+		}
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			var tries atomic.Int32
@@ -75,8 +101,13 @@ func TestProbeReportsEachFailure(t *testing.T) {
 			}))
 			defer ts.Close()
 			cmd := exec.Command("bash", "../../ops/probe.sh", ts.URL)
-			cmd.Env = append(os.Environ(), "RETRY_DELAY=0")
+			cmd.Env = append(os.Environ(), "RETRY_DELAY=0", "HOUR="+hour, "MARKER="+marker)
 			b, e := cmd.Output()
+			if name == "command in trip time" {
+				if _, err := os.Stat(marker); !os.IsNotExist(err) {
+					t.Fatalf("probe ran a command or marker check failed: %v", err)
+				}
+			}
 			out := string(b)
 			if (e == nil) != (len(c.want) == 0) || strings.Count(out, "\n") != len(c.want) {
 				t.Fatalf("got %q (%v), want %q", out, e, c.want)
@@ -85,6 +116,62 @@ func TestProbeReportsEachFailure(t *testing.T) {
 				if !strings.Contains(out, w) {
 					t.Errorf("got %q, want %q", out, w)
 				}
+			}
+		})
+	}
+}
+
+func TestAlarmCheckNeedsFreshPredictions(t *testing.T) {
+	if _, e := exec.LookPath("python3"); e != nil {
+		t.Skip(e)
+	}
+	template, e := os.ReadFile("../../ops/aws.yaml")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, want := range []string{"Handler: index.handler\n", `{URL: "https://32-188-109-110.sslip.io/v1/feed-status"}`} {
+		if !strings.Contains(string(template), want) {
+			t.Errorf("ops/aws.yaml has no %q", want)
+		}
+	}
+	_, code, _ := strings.Cut(string(template), "ZipFile: |")
+	code, _, _ = strings.Cut(code, "\n  CheckRole:")
+	code = strings.ReplaceAll(code, "\n          ", "\n") + "\nhandler(None, None)\n"
+	feed := func(file, trip int64) string {
+		return fmt.Sprintf(`{"source_time":%d,"newest_event_time":%d}`, time.Now().Unix()-file, time.Now().Unix()-trip)
+	}
+	empty := fmt.Sprintf(`{"source_time":%d,"newest_event_time":null}`, time.Now().Unix()-30)
+	const old, none = "The predictions are too old.", "There are no predictions."
+	for name, c := range map[string]struct {
+		body, want string
+		hour       int
+	}{
+		"fresh":                       {feed(30, 30), "", 20},
+		"short gap at METRO":          {feed(750, 750), "", 20},
+		"ingestion stopped":           {feed(1200, 1200), old, 20},
+		"ingestion stopped, at night": {feed(1200, 1200), old, 8},
+		"every trip is old":           {feed(30, 1200), old, 15},
+		"every trip is old, evening":  {feed(30, 1200), old, 4},
+		"silent last bus":             {feed(30, 1200), "", 5},
+		"silent first bus":            {feed(30, 1200), "", 14},
+		"file without trips":          {empty, none, 20},
+		"no trips at night":           {empty, "", 8},
+		"nothing published yet":       {`{"source_time":null,"newest_event_time":null}`, none, 8},
+		"another page answers":        {"<html></html>", "JSONDecodeError", 20},
+		"database down":               {"", "HTTP Error 503", 20},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if c.body == "" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+				fmt.Fprint(w, c.body)
+			}))
+			defer ts.Close()
+			cmd := exec.Command("python3", "-c", fmt.Sprintf("import time\ntime.gmtime = lambda: time.struct_time((2026, 1, 1, %d, 0, 0, 3, 1, 0))\n", c.hour)+code)
+			cmd.Env = append(os.Environ(), "URL="+ts.URL)
+			if out, e := cmd.CombinedOutput(); (e == nil) != (c.want == "") || !strings.Contains(string(out), c.want) {
+				t.Fatalf("got %s(%v), want %q", out, e, c.want)
 			}
 		})
 	}

@@ -158,11 +158,19 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/v1/feed-status" {
 		st, e := a.Store.Status(ctx)
+		// METRO can send a fresh file in which every trip is old. Riders then see stale predictions.
+		var newest *int64
+		if e == nil {
+			e = a.Store.DB.QueryRow(ctx, "SELECT max(COALESCE(event_time,$2)) FROM observations WHERE generation=$1 AND predicted>=$3", st.Generation, st.Source, a.Store.Now().Unix()).Scan(&newest)
+		}
 		if e != nil {
 			fail(503, "database unavailable")
 			return
 		}
-		_ = json.NewEncoder(w).Encode(st)
+		_ = json.NewEncoder(w).Encode(struct {
+			Status
+			Newest *int64 `json:"newest_event_time"`
+		}{st, newest})
 		return
 	}
 	limit := 20

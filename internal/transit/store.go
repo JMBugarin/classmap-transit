@@ -117,6 +117,40 @@ func Decode(raw []byte) (*gtfs.FeedMessage, error) {
 	}
 	return &m, nil
 }
+
+// stopTime returns the predicted time of a stop, or nil, and whether the stop should have one.
+func stopTime(u *gtfs.TripUpdate, st *gtfs.TripUpdate_StopTimeUpdate) (at *int64, expected bool) {
+	if u.GetTrip().GetScheduleRelationship() == gtfs.TripDescriptor_CANCELED {
+		return nil, false
+	}
+	if rel := st.GetScheduleRelationship(); rel == gtfs.TripUpdate_StopTimeUpdate_SKIPPED || rel == gtfs.TripUpdate_StopTimeUpdate_NO_DATA {
+		return nil, false
+	}
+	ev := st.GetDeparture()
+	if ev == nil || ev.Time == nil {
+		ev = st.GetArrival()
+	}
+	if st.GetStopId() == "" || ev == nil {
+		return nil, true
+	}
+	return ev.Time, true
+}
+
+// readable is false when most stops that should have a time have none, for example after METRO changes its format.
+func readable(m *gtfs.FeedMessage) bool {
+	n := 0
+	for _, en := range m.Entity {
+		u := en.GetTripUpdate()
+		for _, st := range u.GetStopTimeUpdate() {
+			if at, expected := stopTime(u, st); at != nil {
+				n++
+			} else if expected {
+				n--
+			}
+		}
+	}
+	return n >= 0
+}
 func (s *Store) Process(ctx context.Context, j Job) error {
 	tx, e := s.DB.Begin(ctx)
 	if e != nil {
@@ -138,7 +172,7 @@ func (s *Store) Process(ctx context.Context, j Job) error {
 	}
 	outcome := "published"
 	m, parseErr := Decode(raw)
-	if parseErr != nil || source == nil || *source > s.Now().Add(30*time.Second).Unix() {
+	if parseErr != nil || source == nil || *source > s.Now().Add(30*time.Second).Unix() || !readable(m) {
 		outcome = "quarantined"
 	} else {
 		if _, e = tx.Exec(ctx, "INSERT INTO feed_state(ns,feed) VALUES($1,$2) ON CONFLICT DO NOTHING", ns, feed); e != nil {
@@ -166,12 +200,8 @@ func (s *Store) Process(ctx context.Context, j Job) error {
 				}
 				seen := map[uint32]bool{}
 				for i, st := range u.StopTimeUpdate {
-					ev := st.GetDeparture()
-					if ev == nil || ev.Time == nil {
-						ev = st.GetArrival()
-					}
-					rel := st.GetScheduleRelationship()
-					if st.GetStopId() == "" || ev == nil || ev.Time == nil || rel == gtfs.TripUpdate_StopTimeUpdate_SKIPPED || rel == gtfs.TripUpdate_StopTimeUpdate_NO_DATA {
+					at, _ := stopTime(u, st)
+					if at == nil {
 						continue
 					}
 					var event *int64
@@ -185,7 +215,7 @@ func (s *Store) Process(ctx context.Context, j Job) error {
 						seen[q] = true
 						sequence = int(q)
 					}
-					_, e = tx.Exec(ctx, "INSERT INTO observations(generation,entity,sequence,trip,stop,predicted,event_time) VALUES($1,$2,$3,$4,$5,$6,$7)", j.Capture, en.GetId(), sequence, u.GetTrip().GetTripId(), st.GetStopId(), ev.GetTime(), event)
+					_, e = tx.Exec(ctx, "INSERT INTO observations(generation,entity,sequence,trip,stop,predicted,event_time) VALUES($1,$2,$3,$4,$5,$6,$7)", j.Capture, en.GetId(), sequence, u.GetTrip().GetTripId(), st.GetStopId(), *at, event)
 					if e != nil {
 						return e
 					}

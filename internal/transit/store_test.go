@@ -142,6 +142,86 @@ func TestQuarantine(t *testing.T) {
 		}
 	}
 }
+
+// A file that this service cannot read must not look like fresh predictions.
+func TestMostlyUnreadableFileIsNotPublished(t *testing.T) {
+	s, ns := setup(t)
+	ctx := context.Background()
+	raw, e := os.ReadFile("../../fixtures/metro-trips.pb")
+	if e != nil {
+		t.Fatal(e)
+	}
+	start := s.Now().Unix()
+	for i, c := range []struct {
+		name string
+		lose func(i int, st *gtfs.TripUpdate_StopTimeUpdate)
+		want string
+	}{
+		{"as METRO sends it", func(int, *gtfs.TripUpdate_StopTimeUpdate) {}, "published"},
+		{"delays instead of times", func(_ int, st *gtfs.TripUpdate_StopTimeUpdate) {
+			st.Arrival, st.Departure = &gtfs.TripUpdate_StopTimeEvent{Delay: proto.Int32(30)}, nil
+		}, "quarantined"},
+		{"more than half without a stop", func(i int, st *gtfs.TripUpdate_StopTimeUpdate) {
+			if i < 1014 {
+				st.StopId = nil
+			}
+		}, "quarantined"},
+		{"half without a time", func(i int, st *gtfs.TripUpdate_StopTimeUpdate) {
+			if i < 1013 {
+				st.Arrival, st.Departure = nil, nil
+			}
+		}, "published"},
+		{"all stops skipped", func(_ int, st *gtfs.TripUpdate_StopTimeUpdate) {
+			st.Arrival, st.Departure, st.ScheduleRelationship = nil, nil, gtfs.TripUpdate_StopTimeUpdate_SKIPPED.Enum()
+		}, "published"},
+	} {
+		m, e := Decode(raw)
+		if e != nil {
+			t.Fatal(e)
+		}
+		m.Header.Timestamp = proto.Uint64(uint64(start - 60 + int64(i)))
+		n := 0
+		for _, en := range m.Entity {
+			for _, st := range en.GetTripUpdate().GetStopTimeUpdate() {
+				c.lose(n, st)
+				n++
+			}
+		}
+		b, e := proto.Marshal(m)
+		if e != nil || n != 2026 {
+			t.Fatal(n, e)
+		}
+		id := process(t, s, ns, b)
+		var outcome string
+		var live bool
+		if e = s.DB.QueryRow(ctx, "SELECT outcome,(SELECT generation=$1 FROM feed_state WHERE ns=$2) FROM outcomes WHERE capture=$1", id, ns).Scan(&outcome, &live); e != nil || outcome != c.want || live != (c.want == "published") {
+			t.Errorf("%s: %s, live %v (%v), want %s", c.name, outcome, live, e, c.want)
+		}
+	}
+}
+
+// METRO lists the trips that it cancels. They are no predictions, and their stops need no times.
+func TestCanceledTripsAreLeftOut(t *testing.T) {
+	s, ns := setup(t)
+	now := s.Now().Unix()
+	trip := func(id string, state gtfs.TripDescriptor_ScheduleRelationship, times ...*int64) *gtfs.FeedEntity {
+		u := &gtfs.TripUpdate{Trip: &gtfs.TripDescriptor{TripId: proto.String(id), ScheduleRelationship: state.Enum()}}
+		for _, at := range times {
+			u.StopTimeUpdate = append(u.StopTimeUpdate, &gtfs.TripUpdate_StopTimeUpdate{StopId: proto.String("a"), Departure: &gtfs.TripUpdate_StopTimeEvent{Time: at}})
+		}
+		return &gtfs.FeedEntity{Id: proto.String(id), TripUpdate: u}
+	}
+	at := proto.Int64(now + 300)
+	id := processTripUpdates(t, s, ns,
+		trip("runs", gtfs.TripDescriptor_SCHEDULED, at),
+		trip("canceled", gtfs.TripDescriptor_CANCELED),
+		trip("canceled with times", gtfs.TripDescriptor_CANCELED, at, at),
+		trip("canceled without times", gtfs.TripDescriptor_CANCELED, nil, nil, nil, nil))
+	var outcome, trips string
+	if e := s.DB.QueryRow(context.Background(), "SELECT outcome,(SELECT string_agg(trip,',') FROM observations WHERE generation=$1) FROM outcomes WHERE capture=$1", id).Scan(&outcome, &trips); e != nil || outcome != "published" || trips != "runs" {
+		t.Fatal(outcome, trips, e)
+	}
+}
 func TestReplayDeterministicAndIsolated(t *testing.T) {
 	s, ns := setup(t)
 	now := uint64(s.Now().Unix())
@@ -244,6 +324,42 @@ func TestWarmCacheFreshness(t *testing.T) {
 	a.mu.Unlock()
 	if get() != "stale" {
 		t.Fatal("warm cache disguised age")
+	}
+}
+
+// METRO can send a fresh file in which every trip is old. Riders then see stale predictions, and the alarm must see it too.
+func TestFeedStatusHasTheNewestTrip(t *testing.T) {
+	s, ns := setup(t)
+	now := time.Now()
+	s.Now = func() time.Time { return now }
+	trip := func(id string, updated *uint64) *gtfs.FeedEntity {
+		return &gtfs.FeedEntity{Id: proto.String(id), TripUpdate: &gtfs.TripUpdate{Trip: &gtfs.TripDescriptor{TripId: proto.String(id)}, Timestamp: updated,
+			StopTimeUpdate: []*gtfs.TripUpdate_StopTimeUpdate{{StopId: proto.String("a"), Departure: &gtfs.TripUpdate_StopTimeEvent{Time: proto.Int64(now.Unix() + 300)}}}}}
+	}
+	ago := func(seconds int64) *uint64 { return proto.Uint64(uint64(now.Unix() - seconds)) }
+	passed := trip("passed", ago(1))
+	passed.TripUpdate.StopTimeUpdate[0].Departure.Time = proto.Int64(now.Unix() - 1)
+	due := trip("due", ago(1000))
+	due.TripUpdate.StopTimeUpdate[0].Departure.Time = proto.Int64(now.Unix())
+	for name, c := range map[string]struct {
+		trips []*gtfs.FeedEntity
+		want  string
+	}{
+		"only passed predictions":     {[]*gtfs.FeedEntity{passed}, "null"},
+		"one prediction due now":      {[]*gtfs.FeedEntity{passed, due}, fmt.Sprint(now.Unix() - 1000)},
+		"every trip is old":           {[]*gtfs.FeedEntity{trip("one", ago(1200)), trip("two", ago(1000))}, fmt.Sprint(now.Unix() - 1000)},
+		"a trip without its own time": {[]*gtfs.FeedEntity{trip("one", ago(1200)), trip("two", nil)}, fmt.Sprint(now.Unix())},
+		"no trips":                    {nil, "null"},
+	} {
+		id := processTripUpdates(t, s, ns+name, c.trips...)
+		if _, e := s.DB.Exec(context.Background(), "INSERT INTO feed_state(ns,feed,generation,source_time,hash) VALUES('live','trips',$1,$2,'test') ON CONFLICT(ns,feed) DO UPDATE SET generation=$1,source_time=$2", id, now.Unix()); e != nil {
+			t.Fatal(e)
+		}
+		w := httptest.NewRecorder()
+		(&API{Store: s}).ServeHTTP(w, httptest.NewRequest("GET", "/v1/feed-status", nil))
+		if body := w.Body.String(); w.Code != 200 || !strings.Contains(body, fmt.Sprintf(`"generation":%d,"source_time":%d,`, id, now.Unix())) || !strings.Contains(body, `"freshness":"fresh","newest_event_time":`+c.want+"}") {
+			t.Errorf("%s: %s", name, body)
+		}
 	}
 }
 func FuzzDecode(f *testing.F) {

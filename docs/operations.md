@@ -43,20 +43,74 @@ One METRO file holds one season: the autumn 2026 file covers 2026-09-10 to 2026-
 
 Each import adds about 60 MB, and old versions are kept. A handful a season is fine. If METRO starts changing the file every day, delete old versions. The daily backup starts to refuse for lack of space long before the volume is full, and the outside check then reports that maintenance has not finished.
 
+## Outage alarm
+
+`ops/aws.yaml` is a CloudFormation stack for us-west-2. It holds this alarm and the [daily volume snapshots](#daily-volume-snapshots). An account admin creates it once, for example in CloudShell, because the deploy user has no IAM, Lambda or Data Lifecycle Manager permissions:
+
+```
+curl -fsSO https://raw.githubusercontent.com/JMBugarin/classmap-transit/main/ops/aws.yaml
+aws cloudformation deploy --region us-west-2 --stack-name classmap-transit --template-file aws.yaml \
+  --capabilities CAPABILITY_IAM --parameter-overrides Email=<address>
+```
+
+AWS then sends a confirmation email. Do not open its link. If you confirm that way, anything that opens the unsubscribe link of a later email ends the alarm emails, and a mail scanner can do that. Copy `TopicArn` and `Token` from the link and run:
+
+```
+aws sns confirm-subscription --region us-west-2 --topic-arn <TopicArn> --token <Token> --authenticate-on-unsubscribe true
+```
+
+AWS deletes an unconfirmed subscription after 48 hours. The deploy command does not bring it back, so subscribe again:
+
+```
+aws sns subscribe --region us-west-2 --protocol email --notification-endpoint <address> --topic-arn "$(aws cloudformation describe-stack-resource \
+  --region us-west-2 --stack-name classmap-transit --logical-resource-id Topic --query StackResourceDetail.PhysicalResourceId --output text)"
+```
+
+A new stack sets the alarm off once, before its first run. Wait until this prints `OK`:
+
+```
+aws cloudwatch describe-alarms --region us-west-2 --alarm-names classmap-transit-predictions --query 'MetricAlarms[].StateValue' --output text
+```
+
+Then test the email. Two must arrive, one for `ALARM` and one for `OK` at the next good evaluation:
+
+```
+aws cloudwatch set-alarm-state --region us-west-2 --alarm-name classmap-transit-predictions --state-value ALARM --state-reason test
+```
+
+On 2026-12-26 the stack had not been created yet.
+
+A Lambda function gets `/v1/feed-status` from the public address every five minutes. It fails unless the service answers and METRO's newest usable trips file is at most 15 minutes old by METRO's own timestamp. A file that this service cannot read does not count. From 15:00 to 05:00 UTC, at least one trip with a prediction due now or later must be that fresh too. `newest_event_time` gives the latest update among those trips, using the file time when a trip has no update time. If no prediction remains, the field is null and the daytime check fails. In those hours METRO's file always has a trip that starts within 90 minutes, and such a trip carries the time of the file. At night there may be no trip, or only a last one, which METRO keeps for up to 30 minutes after its bus goes silent. If no run passes in three five-minute periods in a row, the alarm `classmap-transit-predictions` sends an email, and it sends another when a run passes again. By simulation, that takes:
+
+- 10 to 17 minutes after the service stops answering;
+- 25 to 32 minutes after the last usable file, or by day the last update of any trip, if only the predictions stop;
+- about 26 minutes after the function's last run, if the function itself stops. CloudWatch then looks back over five periods.
+
+METRO's longest gap so far, 21 minutes, is too short to set it off. One good run in three periods keeps the alarm quiet, so it does not report a service that goes up and down. It runs in the same region as the host and cannot report the loss of the whole region. It also stays quiet when METRO loses only the positions of its buses: trips that have not started keep the time of the file.
+
+When the alarm goes off, run `ops/probe.sh https://32-188-109-110.sslip.io` to see what fails. If only the predictions are old, see [Outside check](#outside-check). If feed status does not answer, check `df -h` and the logs of the `db` and `api` containers on the host, and compare with the [full disk of December 2026](#incident-disk-full-2026-12-07-to-2026-12-24).
+
+The emails are the outage record. For 30 days AWS also keeps every change of state:
+
+```
+aws cloudwatch describe-alarm-history --region us-west-2 --alarm-name classmap-transit-predictions --history-item-type StateUpdate \
+  --query 'AlarmHistoryItems[].[Timestamp,HistorySummary]' --output text
+```
+
 ## Outside check
 
-`.github/workflows/uptime.yml` runs `ops/probe.sh` against the public address every 15 minutes. It reports a problem when:
+`.github/workflows/uptime.yml` runs `ops/probe.sh` against the public address. It covers more than the alarm but runs far less often. It asks for a run every 15 minutes, but GitHub starts only a few of them. On 2026-12-25, 85 of 100 public repositories with an uptime check like this one had got four or five runs in 24 hours. The check reports a problem when:
 
 - feed status, vehicles or departures do not answer after three tries;
-- predictions or vehicles are more than 15 minutes old by METRO's own timestamp;
+- predictions or vehicles are more than 15 minutes old by METRO's own timestamp, or between 15:00 and 05:00 UTC no prediction due now or later comes from a trip updated in the last 15 minutes;
 - `maintain.sh` has not finished for 26 hours, or the disk is 80% full;
 - METRO's schedule file was last checked three or more days ago, or no imported schedule covers today.
 
-A METRO failure can open an issue too. From 2026-11-17 to 2026-12-07 its longest gaps in usable predictions were 21 minutes (2026-11-19 08:01 to 08:22 UTC) and 12 minutes. Old predictions with current vehicles mean that METRO's trips feed has stalled or that this service has stopped storing it, so check METRO's trips URL and the API log first. If both are old, METRO's feeds or the host's outbound network are down.
+A METRO failure can open an issue too. From 2026-11-17 to 2026-12-07 its longest gaps in usable predictions were 21 minutes (2026-11-19 08:01 to 08:22 UTC) and 12 minutes. Old predictions with current vehicles mean that METRO's trips feed has stalled or that this service has stopped storing it, so check METRO's trips URL and the API log first. A growing `quarantined` count on the operator page means that METRO's files arrive but this service cannot read them. If both are old, METRO's feeds or the host's outbound network are down.
 
 The last two items come from `GET /v1/maintenance`, a small file that `maintain.sh` writes only when it reaches its end. Caddy serves it straight from `status/`, so it answers even when the API is down. Its `schedule_ends` is the last day covered without a gap (`ops/schedule-ends.sql`).
 
-A failure opens one issue labelled `outage` and assigned to the owner, which GitHub sends by email. A different problem while it is open adds a comment, and the next good check closes it. The open and close times of those issues are the outage record: `gh issue list --label outage --state all --limit 1000 --json title,createdAt,closedAt`. GitHub can start scheduled runs late.
+A failure opens one issue labelled `outage` and assigned to the owner, which GitHub sends by email. A different problem while it is open adds a comment, and the next good check closes it. Those times can be hours late, so the [outage alarm](#outage-alarm) has the record.
 
 GitHub disables scheduled workflows in public repositories after 60 days of inactivity. When the latest commit on `main` is at least 50 days old, `ops/remind.sh` opens one `uptime-reminder` issue for the owner. It gives the stop date in UTC. Any commit to `main` before then prevents the check from stopping. The next scheduled run closes the reminder after a new commit. The reminder runs after outage reporting. If it fails, the run fails.
 
@@ -84,18 +138,9 @@ Data loss window: with a daily backup, up to 24 h of realtime captures can be lo
 
 ### Daily volume snapshots
 
-The root volume has the tag `backup=daily`. An account admin creates this policy once, because the deploy user has no IAM or Data Lifecycle Manager permissions:
+The root volume has the tag `backup=daily`. The [stack](#outage-alarm) has a Data Lifecycle Manager policy that takes a snapshot of every volume with that tag once a day and keeps seven. It starts between 12:00 and 13:00 UTC, after the 11:00 dump. Until the stack exists, the copies off the volume are two manual snapshots, `snap-0276bf58ff4ba696c` (2026-11-17) and `snap-0ee6c078554c72cb2` (2026-12-24).
 
-```
-aws dlm create-default-role --region us-west-2 --resource-type snapshot
-aws dlm create-lifecycle-policy --region us-west-2 --state ENABLED --description "classmap-transit daily" \
-  --execution-role-arn "$(aws iam get-role --role-name AWSDataLifecycleManagerDefaultRole --query Role.Arn --output text)" \
-  --policy-details '{"ResourceTypes":["VOLUME"],"TargetTags":[{"Key":"backup","Value":"daily"}],"Schedules":[{"Name":"daily","CreateRule":{"Interval":24,"IntervalUnit":"HOURS","Times":["12:00"]},"RetainRule":{"Count":7}}]}'
-```
-
-On 2026-12-25 that had not been done yet. Until it is, the copies off the volume are two manual snapshots, `snap-0276bf58ff4ba696c` (2026-11-17) and `snap-0ee6c078554c72cb2` (2026-12-24).
-
-The policy takes a snapshot of every volume with that tag once a day and keeps seven. It starts between 12:00 and 13:00 UTC, after the 11:00 dump. The deploy user can list the snapshots:
+The deploy user can list the snapshots:
 
 ```
 aws ec2 describe-snapshots --region us-west-2 --filters Name=volume-id,Values=vol-053069a3e1b3253dd --query 'Snapshots[].[StartTime,State,SnapshotId]' --output text
@@ -211,13 +256,13 @@ Fixes:
 - Prune and migrations set `statement_timeout = 0` for their own transaction, as the schedule import already did. `TestPruneOutlastsStatementTimeout` reproduces the failure.
 - `maintain.sh` deletes old dumps before the backup, and prunes even when the backup fails.
 - `backup.sh` refuses to start without room for the dump, and removes its file when `pg_dump` fails. `TestMaintainOnANearlyFullDisk` covers both scripts.
-- Nothing had reported the failing job or the outage. The [outside check](#outside-check) now does.
+- Nothing had reported the failing job or the outage. The [outside check](#outside-check) now does, within hours. The [outage alarm](#outage-alarm) reports an outage within minutes, once its stack exists.
 
 No stored data was lost. The polls during the outage were, except for 13 that PostgreSQL stored when it came up for a few seconds after midnight UTC.
 
 ### Cost and budget
 
-The running cost is about $18.30/month: t4g.small $12.10, public IPv4 $3.60, gp3 20 GB $1.60, and about $1.00 for the snapshot of 2026-12-24, which holds the full 20 GB. Seven daily snapshots would add at most $3.40, at the 10 GB a day or less that the host wrote before the outage. The deploy user can't read AWS Budgets or Cost Explorer, so this repo hasn't verified the $25/month budget alert. Check it in the console.
+The running cost is about $18.30/month: t4g.small $12.10, public IPv4 $3.60, gp3 20 GB $1.60, and about $1.00 for the snapshot of 2026-12-24, which holds the full 20 GB. Seven daily snapshots would add at most $3.40, at the 10 GB a day or less that the host wrote before the outage. The outage alarm would add less than $0.20. The deploy user can't read AWS Budgets or Cost Explorer, so this repo hasn't verified the $25/month budget alert. Check it in the console.
 
 ## Opt-in weekly activity (O02)
 
