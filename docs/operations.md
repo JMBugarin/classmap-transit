@@ -66,7 +66,7 @@ aws sns subscribe --region us-west-2 --protocol email --notification-endpoint <a
   --region us-west-2 --stack-name classmap-transit --logical-resource-id Topic --query StackResourceDetail.PhysicalResourceId --output text)"
 ```
 
-A new stack sets the alarm off once, before its first run. Wait until this prints `OK`:
+A new stack sets the alarm off once, before the first result arrives. Wait until this prints `OK`:
 
 ```
 aws cloudwatch describe-alarms --region us-west-2 --alarm-names classmap-transit-predictions --query 'MetricAlarms[].StateValue' --output text
